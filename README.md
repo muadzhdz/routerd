@@ -1,4 +1,11 @@
-<h1 align="center">routerd</h1>
+<pre align="center">
+ ██████╗  ██████╗ ██╗   ██╗████████╗███████╗██████╗ ██████╗ 
+ ██╔══██╗██╔═══██╗██║   ██║╚══██╔══╝██╔════╝██╔══██╗██╔══██╗
+ ██████╔╝██║   ██║██║   ██║   ██║   █████╗  ██████╔╝██║  ██║
+ ██╔══██╗██║   ██║██║   ██║   ██║   ██╔══╝  ██╔══██╗██║  ██║
+ ██║  ██║╚██████╔╝╚██████╔╝   ██║   ███████╗██║  ██║██████╔╝
+ ╚═╝  ╚═╝ ╚═════╝  ╚═════╝    ╚═╝   ╚══════╝╚═╝  ╚═╝╚═════╝ 
+</pre>
 
 <p align="center">
   <a href="https://github.com/muadzhdz/routerd/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/muadzhdz/routerd/ci.yml?branch=main&style=flat-square&logo=github&label=CI" alt="CI" /></a>
