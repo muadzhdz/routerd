@@ -16,11 +16,15 @@ func SetDefaultController(ctrl *Controller) {
 
 // ConnectedClient represents metadata for a device connected to the hotspot.
 type ConnectedClient struct {
-	MAC       string
-	IP        string
-	Hostname  string
-	Signal    string
-	TxBitrate string
+	MAC          string
+	IP           string
+	Hostname     string
+	Signal       string
+	TxBitrate    string
+	RxBytes      uint64
+	TxBytes      uint64
+	ConnectedSec uint64
+	Blocked      bool
 }
 
 // StartHotspot is a backward-compatible adapter to start the hotspot via the default Controller.

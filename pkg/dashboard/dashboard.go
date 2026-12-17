@@ -19,14 +19,23 @@ var sparkBlocks = []rune{' ', ' ', '▂', '▃', '▄', '▅', '▆', '▇', '�
 // Adaptive ANSI 16-color palette that inherits the user's terminal theme (like btop).
 var (
 	styleBorder      = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
-	styleBorderFocus = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
+	styleBorderEbpf  = lipgloss.NewStyle().Foreground(lipgloss.Color("4"))
+	styleBorderAP    = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
+	styleBorderNet   = lipgloss.NewStyle().Foreground(lipgloss.Color("5"))
+	styleBorderFeed  = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
 	styleTab         = lipgloss.NewStyle().Foreground(lipgloss.Color("6")).Bold(true)
+	styleTabAP       = lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Bold(true)
+	styleTabNet      = lipgloss.NewStyle().Foreground(lipgloss.Color("5")).Bold(true)
+	styleTabFeed     = lipgloss.NewStyle().Foreground(lipgloss.Color("3")).Bold(true)
 	styleMuted       = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 	styleAccent      = lipgloss.NewStyle().Foreground(lipgloss.Color("4"))
+	styleCyan        = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
 	styleGood        = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
 	styleWarn        = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
-	styleAlert       = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
+	styleAlert       = lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Bold(true)
 	styleUpload      = lipgloss.NewStyle().Foreground(lipgloss.Color("5"))
+	styleSelectedRow = lipgloss.NewStyle().Background(lipgloss.Color("3")).Foreground(lipgloss.Color("0")).Bold(true)
+	styleHeaderCol   = lipgloss.NewStyle().Foreground(lipgloss.Color("7")).Bold(true)
 )
 
 // Config carries initial parameters for dashboard initialization.
@@ -51,6 +60,7 @@ type Config struct {
 	ProcessEventChan <-chan engine.ProcessEvent
 	SnapshotChan     <-chan telemetry.Snapshot
 	IsRemoteClient   bool
+	ActionFunc       func(cmd string, args ...string) (string, error)
 	ShutdownFunc     func()
 }
 
@@ -106,7 +116,11 @@ type Model struct {
 
 	// Interactivity & Focus
 	focusPane        int // 0 = STATIONS, 1 = LIVE FEED
-	feedFilterMode   int // 0 = ALL, 1 = DNS, 2 = SOCK
+	feedFilterMode   int // 0 = ALL, 1 = DNS, 2 = SOCK, 3 = BLOCKED
+	feedPaused       bool
+	searchActive     bool
+	searchQuery      string
+	statusMsg        string
 	showHelp         bool
 	selectedIdx      int
 	selectedLogIdx   int
@@ -221,6 +235,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
+		if m.searchActive {
+			switch msg.Type {
+			case tea.KeyEsc:
+				m.searchActive = false
+				m.searchQuery = ""
+				m.selectedLogIdx = 0
+				m.logViewportStart = 0
+			case tea.KeyEnter:
+				m.searchActive = false
+				m.selectedLogIdx = 0
+				m.logViewportStart = 0
+			case tea.KeyBackspace:
+				if len(m.searchQuery) > 0 {
+					m.searchQuery = m.searchQuery[:len(m.searchQuery)-1]
+					m.selectedLogIdx = 0
+					m.logViewportStart = 0
+				}
+			case tea.KeyRunes:
+				m.searchQuery += string(msg.Runes)
+				m.selectedLogIdx = 0
+				m.logViewportStart = 0
+			}
+			return m, nil
+		}
+
 		switch msg.String() {
 		case "q", "ctrl+c":
 			m.quitting = true
@@ -240,6 +279,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.logViewportStart = 0
 		case "?":
 			m.showHelp = !m.showHelp
+		case " ":
+			m.feedPaused = !m.feedPaused
+			if m.feedPaused {
+				m.statusMsg = "Feed paused (Space to resume)"
+			} else {
+				m.statusMsg = "Feed resumed"
+			}
+		case "/":
+			m.searchActive = true
+			m.focusPane = 1
 		case "1":
 			m.feedFilterMode = 0
 			m.selectedLogIdx = 0
@@ -252,6 +301,46 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.feedFilterMode = 2
 			m.selectedLogIdx = 0
 			m.logViewportStart = 0
+		case "4":
+			m.feedFilterMode = 3
+			m.selectedLogIdx = 0
+			m.logViewportStart = 0
+		case "K":
+			if m.focusPane == 0 && m.cfg.ActionFunc != nil && len(m.clients) > 0 && m.selectedIdx >= 0 && m.selectedIdx < len(m.clients) {
+				target := m.clients[m.selectedIdx]
+				if out, err := m.cfg.ActionFunc("kick", target.MAC); err != nil {
+					m.statusMsg = "Kick failed: " + err.Error()
+				} else {
+					m.statusMsg = out
+				}
+			}
+		case "X":
+			if m.focusPane == 0 && m.cfg.ActionFunc != nil && len(m.clients) > 0 && m.selectedIdx >= 0 && m.selectedIdx < len(m.clients) {
+				target := m.clients[m.selectedIdx]
+				action := "block_client"
+				if target.Blocked {
+					action = "unblock_client"
+				}
+				if out, err := m.cfg.ActionFunc(action, target.MAC); err != nil {
+					m.statusMsg = "Client filter failed: " + err.Error()
+				} else {
+					m.statusMsg = out
+					m.clients[m.selectedIdx].Blocked = !target.Blocked
+				}
+			}
+		case "B":
+			if m.focusPane == 1 && m.cfg.ActionFunc != nil {
+				filtered := m.filteredLogs()
+				if len(filtered) > 0 && m.selectedLogIdx >= 0 && m.selectedLogIdx < len(filtered) {
+					if dom := extractDomainFromLog(filtered[m.selectedLogIdx]); dom != "" {
+						if out, err := m.cfg.ActionFunc("dns_block", dom); err != nil {
+							m.statusMsg = "Block domain failed: " + err.Error()
+						} else {
+							m.statusMsg = out
+						}
+					}
+				}
+			}
 		case "r":
 			if m.cfg.HotspotActive && !m.cfg.IsRemoteClient {
 				clients, _ := hotspot.GetConnectedClients()
@@ -309,6 +398,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "esc":
 			m.showHelp = false
+			m.searchActive = false
+			m.searchQuery = ""
+			m.statusMsg = ""
 			m.filterClientIP = ""
 			m.feedFilterMode = 0
 			m.selectedLogIdx = 0
@@ -391,9 +483,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) addLog(entry string) {
-	wasAtEnd := (m.selectedLogIdx >= len(m.logs)-1) || (m.selectedLogIdx == 0 && len(m.logs) == 0)
+	wasAtEnd := !m.feedPaused && ((m.selectedLogIdx >= len(m.logs)-1) || (m.selectedLogIdx == 0 && len(m.logs) == 0))
 	m.logs = append(m.logs, entry)
-	maxLogs := 100
+	maxLogs := 500
 	if len(m.logs) > maxLogs {
 		m.logs = m.logs[len(m.logs)-maxLogs:]
 		if m.selectedLogIdx > 0 {
@@ -403,6 +495,92 @@ func (m *Model) addLog(entry string) {
 	if wasAtEnd {
 		m.selectedLogIdx = len(m.logs) - 1
 	}
+}
+
+func matchesClientIP(logLine, ip string) bool {
+	if ip == "" {
+		return true
+	}
+	return strings.Contains(logLine, " "+ip+":") || strings.Contains(logLine, " "+ip+" ")
+}
+
+func extractDomainFromLog(logLine string) string {
+	idx := strings.Index(logLine, "] DNS ")
+	if idx == -1 {
+		return ""
+	}
+	arrow := strings.Index(logLine[idx:], "-> ")
+	if arrow == -1 {
+		return ""
+	}
+	rest := strings.TrimSpace(logLine[idx+arrow+3:])
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return ""
+	}
+	dom := strings.TrimSuffix(fields[0], ".")
+	if dom == "" || dom == "malformed" {
+		return ""
+	}
+	return dom
+}
+
+func (m Model) filteredLogs() []string {
+	var out []string
+	q := strings.ToLower(strings.TrimSpace(m.searchQuery))
+	for _, l := range m.logs {
+		switch m.feedFilterMode {
+		case 1:
+			if !strings.Contains(l, "] DNS ") {
+				continue
+			}
+		case 2:
+			if !strings.Contains(l, "] SOCK ") {
+				continue
+			}
+		case 3:
+			if !strings.Contains(l, "(blocked)") {
+				continue
+			}
+		}
+		if m.filterClientIP != "" && !matchesClientIP(l, m.filterClientIP) {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(l), q) {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+func colorizeLogLine(raw string) string {
+	// Colorize structured DNS / SOCK log lines with ANSI 16-color terminal palette
+	if strings.HasPrefix(raw, "[") {
+		if closeIdx := strings.Index(raw, "] "); closeIdx > 0 {
+			ts := styleMuted.Render(raw[:closeIdx+1])
+			rest := raw[closeIdx+2:]
+			if strings.HasPrefix(rest, "DNS ") {
+				body := rest[4:]
+				badge := styleCyan.Bold(true).Render("DNS ")
+				if strings.Contains(body, "(blocked)") {
+					body = strings.Replace(body, "(blocked)", styleAlert.Render("(blocked)"), 1)
+				} else if strings.Contains(body, "(cache)") {
+					body = strings.Replace(body, "(cache)", styleGood.Render("(cache)"), 1)
+				}
+				body = strings.Replace(body, "[OK]", styleGood.Render("[OK]"), 1)
+				body = strings.Replace(body, "[FAIL]", styleAlert.Render("[FAIL]"), 1)
+				return ts + " " + badge + body
+			}
+			if strings.HasPrefix(rest, "SOCK ") {
+				body := rest[5:]
+				badge := styleUpload.Bold(true).Render("SOCK")
+				return ts + " " + badge + " " + body
+			}
+			return ts + " " + styleMuted.Render(rest)
+		}
+	}
+	return raw
 }
 
 func (m *Model) applySnapshot(snap telemetry.Snapshot) {
@@ -625,31 +803,35 @@ func renderSparkline(values []int, width int) string {
 	return sb.String()
 }
 
-// renderBtopBox renders a box panel in btop style seamlessly integrated into borders.
+// renderBtopBox renders a box panel in btop style with default muted border.
 func renderBtopBox(width, height int, tabs []string, centerTitle string, rightTitle string, contentLines []string) string {
+	return renderStyledBtopBox(width, height, styleBorder, styleTab, tabs, centerTitle, rightTitle, "", "", contentLines)
+}
+
+// renderStyledBtopBox renders a themed btop-style box with optional bottom-left/bottom-right border labels.
+func renderStyledBtopBox(width, height int, borderStyle, tabStyle lipgloss.Style, tabs []string, centerTitle, rightTitle, bottomLeft, bottomRight string, contentLines []string) string {
 	if width < 12 || height < 3 {
 		return ""
 	}
 
 	var sb strings.Builder
 
-	// 1. Top border with clean embedded tags using adaptive terminal theme colors
+	// 1. Top border with embedded colored tabs
 	var header strings.Builder
-	header.WriteString(styleBorder.Render("┌"))
+	header.WriteString(borderStyle.Render("┌"))
 	for _, t := range tabs {
-		header.WriteString(styleBorder.Render("──[ ") + styleTab.Render(t) + styleBorder.Render(" ]"))
+		header.WriteString(borderStyle.Render("──[ ") + tabStyle.Render(t) + borderStyle.Render(" ]"))
 	}
 	if len(tabs) == 0 {
-		header.WriteString(styleBorder.Render("──"))
+		header.WriteString(borderStyle.Render("──"))
 	}
 
 	headStr := header.String()
 	headW := lipgloss.Width(headStr)
 
 	if headW >= width-4 {
-		sb.WriteString(styleBorder.Render("┌"+strings.Repeat("─", width-2)+"┐") + "\n")
+		sb.WriteString(borderStyle.Render("┌"+strings.Repeat("─", width-2)+"┐") + "\n")
 	} else {
-		// Adaptively fit rightTitle based on available width
 		candidates := []string{rightTitle}
 		if strings.Contains(rightTitle, "sync auto zero ") {
 			candidates = append(candidates, strings.Replace(rightTitle, "sync auto zero ", "", 1))
@@ -659,9 +841,9 @@ func renderBtopBox(width, height int, tabs []string, centerTitle string, rightTi
 		var rightW int
 		for _, cand := range candidates {
 			if cand != "" {
-				rightDec = " " + styleMuted.Render(cand) + styleBorder.Render(" ──")
+				rightDec = " " + styleMuted.Render(cand) + borderStyle.Render(" ──")
 			} else {
-				rightDec = styleBorder.Render("──")
+				rightDec = borderStyle.Render("──")
 			}
 			rightW = lipgloss.Width(rightDec)
 			if headW+rightW < width-4 {
@@ -669,13 +851,13 @@ func renderBtopBox(width, height int, tabs []string, centerTitle string, rightTi
 			}
 		}
 		if headW+rightW >= width-4 {
-			rightDec = styleBorder.Render("──")
+			rightDec = borderStyle.Render("──")
 			rightW = 2
 		}
 
 		var centerDec string
 		if centerTitle != "" {
-			centerDec = " " + styleTab.Render(centerTitle) + " "
+			centerDec = " " + tabStyle.Render(centerTitle) + " "
 		}
 		centerW := lipgloss.Width(centerDec)
 
@@ -691,11 +873,11 @@ func renderBtopBox(width, height int, tabs []string, centerTitle string, rightTi
 		leftFill := rem / 2
 		rightFill := rem - leftFill
 		sb.WriteString(headStr)
-		sb.WriteString(styleBorder.Render(strings.Repeat("─", leftFill)))
+		sb.WriteString(borderStyle.Render(strings.Repeat("─", leftFill)))
 		sb.WriteString(centerDec)
-		sb.WriteString(styleBorder.Render(strings.Repeat("─", rightFill)))
+		sb.WriteString(borderStyle.Render(strings.Repeat("─", rightFill)))
 		sb.WriteString(rightDec)
-		sb.WriteString(styleBorder.Render("┐") + "\n")
+		sb.WriteString(borderStyle.Render("┐") + "\n")
 	}
 
 	// 2. Middle content lines
@@ -715,12 +897,33 @@ func renderBtopBox(width, height int, tabs []string, centerTitle string, rightTi
 		if pad < 0 {
 			pad = 0
 		}
-		sb.WriteString(styleBorder.Render("│") + " " + line + strings.Repeat(" ", pad) + " " + styleBorder.Render("│") + "\n")
+		sb.WriteString(borderStyle.Render("│") + " " + line + strings.Repeat(" ", pad) + " " + borderStyle.Render("│") + "\n")
 	}
 
-	// 3. Bottom border
-	botFill := width - 2
-	sb.WriteString(styleBorder.Render("└" + strings.Repeat("─", botFill) + "┘"))
+	// 3. Bottom border with optional btop-style action hints (left) and scroll counter (right)
+	botInner := width - 2
+	if bottomLeft == "" && bottomRight == "" {
+		sb.WriteString(borderStyle.Render("└" + strings.Repeat("─", botInner) + "┘"))
+	} else {
+		bl := ""
+		if bottomLeft != "" {
+			bl = borderStyle.Render("─ ") + styleMuted.Render(bottomLeft) + borderStyle.Render(" ")
+		}
+		br := ""
+		if bottomRight != "" {
+			br = borderStyle.Render(" ") + tabStyle.Render(bottomRight) + borderStyle.Render(" ─")
+		}
+		usedW := lipgloss.Width(bl) + lipgloss.Width(br)
+		if usedW >= botInner {
+			bl = ""
+			usedW = lipgloss.Width(br)
+		}
+		fill := botInner - usedW
+		if fill < 0 {
+			fill = 0
+		}
+		sb.WriteString(borderStyle.Render("└") + bl + borderStyle.Render(strings.Repeat("─", fill)) + br + borderStyle.Render("┘"))
+	}
 
 	return sb.String()
 }
@@ -971,7 +1174,7 @@ func renderEbpfBox(width, height int, currTime string, uptime time.Duration, cfg
 
 	topTabs := []string{"¹ebpf-tcx", "tls-telemetry"}
 	topRight := fmt.Sprintf("WAN: %s │ Uptime: %s", wanIface, uptime.Round(time.Second))
-	return renderBtopBox(width, height, topTabs, currTime, topRight, contentLines)
+	return renderStyledBtopBox(width, height, styleBorderEbpf, styleTab, topTabs, currTime, topRight, "", "", contentLines)
 }
 
 // renderBtopNetBox renders the network box with dual Braille waveforms and floating legend box matching btop layout.
@@ -1047,6 +1250,14 @@ func renderBtopNetBox(width, height int, modeLabel, ifaceName, ipStr string, rxR
 		}
 
 		graphStr := brailleLines[r]
+		mid := innerH / 2
+		if r < mid {
+			graphStr = styleCyan.Render(graphStr)
+		} else if r > mid {
+			graphStr = styleWarn.Render(graphStr)
+		} else {
+			graphStr = styleMuted.Render(graphStr)
+		}
 
 		// Floating legend on the right side
 		legStr := strings.Repeat(" ", legendW)
@@ -1054,13 +1265,13 @@ func renderBtopNetBox(width, height int, modeLabel, ifaceName, ipStr string, rxR
 			legStr = legend[r-legendStart]
 		}
 
-		row := fmt.Sprintf("%s %s %s", scaleStr, graphStr, legStr)
+		row := fmt.Sprintf("%s %s %s", styleMuted.Render(scaleStr), graphStr, legStr)
 		contentLines = append(contentLines, row)
 	}
 
 	tabs := []string{"³net", modeLabel + ": " + ipStr}
 	rightTitle := fmt.Sprintf("sync auto zero ↢b %s n↣", ifaceName)
-	return renderBtopBox(width, height, tabs, "", rightTitle, contentLines)
+	return renderStyledBtopBox(width, height, styleBorderNet, styleTabNet, tabs, "", rightTitle, "", "", contentLines)
 }
 
 func formatCardTop(title string, width int) string {
@@ -1197,7 +1408,7 @@ func renderHotspotBox(width, height int, cfg Config, clientsCount int) string {
 			merged = append(merged, strings.Repeat(" ", innerW))
 		}
 
-		return renderBtopBox(width, height, tabs, "", hotspotStatus, merged)
+		return renderStyledBtopBox(width, height, styleBorderAP, styleTabAP, tabs, "", hotspotStatus, "", "", merged)
 	}
 
 	// Responsive tiered layout for constrained widths with vertical centering
@@ -1223,7 +1434,7 @@ func renderHotspotBox(width, height int, cfg Config, clientsCount int) string {
 	for len(centeredSingle) < innerH {
 		centeredSingle = append(centeredSingle, strings.Repeat(" ", innerW))
 	}
-	return renderBtopBox(width, height, tabs, "", hotspotStatus, centeredSingle)
+	return renderStyledBtopBox(width, height, styleBorderAP, styleTabAP, tabs, "", hotspotStatus, "", "", centeredSingle)
 }
 
 // View renders full-screen grid matching btop layout.
@@ -1246,21 +1457,25 @@ func (m Model) View() string {
 
 	if m.showHelp {
 		helpLines := []string{
-			"Navigation & Controls",
+			styleHeaderCol.Render("Navigation & Controls"),
 			"",
 			"  Tab            Switch focus (Stations <-> Live Feed)",
 			"  Up/Down, j/k   Move selection cursor",
 			"  PgUp / PgDn    Scroll live feed by page",
 			"  g / G          Jump to oldest / latest entry",
 			"  Enter          Filter live feed by selected station IP",
-			"  1 / 2 / 3      Filter feed: 1=All, 2=DNS, 3=Process",
+			"  1 / 2 / 3 / 4  Filter feed: 1=All  2=DNS  3=Proc  4=Blocked",
+			"  /              Live text search in feed (Enter lock, Esc clear)",
+			"  Space          Pause / resume live feed auto-scroll",
+			"  K / X          Stations pane: Kick (K) or Block/Unblock (X) MAC",
+			"  B              Live Feed pane: Sinkhole selected DNS domain",
 			"  b / n          Toggle WAN / LAN bandwidth graph",
 			"  c              Clear live activity buffer",
-			"  Esc            Clear filters / close help",
+			"  Esc            Clear filters / search / close help",
 			"  ?              Toggle this help overlay",
 			"  q / Ctrl+C     Quit (or detach from background daemon)",
 		}
-		return renderBtopBox(totalW, totalH, []string{"help", "keybindings"}, "routerd", "Esc/? close", helpLines)
+		return renderStyledBtopBox(totalW, totalH, styleBorderFeed, styleTabFeed, []string{"help", "keybindings"}, "routerd", "Esc/? close", "", "", helpLines)
 	}
 
 	uptime := time.Since(m.startTime).Round(time.Second)
@@ -1346,19 +1561,19 @@ func (m Model) View() string {
 	box4InnerW := rightW - 4
 
 	// Client Table Header (adaptive to column width)
-	hostW := 16
+	hostW := 14
 	if box4InnerW < 72 {
-		hostW = 12
+		hostW = 10
 	}
-	headerLine := fmt.Sprintf("  %-*s %-15s %-17s %-9s %-8s",
-		hostW, "HOSTNAME", "IP ADDRESS", "MAC ADDRESS", "SIGNAL", "SPEED")
+	headerLine := styleHeaderCol.Render(fmt.Sprintf("  %-*s %-15s %-9s %-9s %-10s",
+		hostW, "HOSTNAME", "IP ADDRESS", "SIGNAL", "TRAFFIC", "SPEED/STATE"))
 	box4Lines = append(box4Lines, headerLine)
-	box4Lines = append(box4Lines, strings.Repeat("─", box4InnerW))
+	box4Lines = append(box4Lines, styleMuted.Render(strings.Repeat("─", box4InnerW)))
 
-	// Client rows with arrow selection and scrolling
+	// Client rows with arrow selection, traffic bytes, and block status
 	maxClientRows := 5
 	if len(m.clients) == 0 {
-		box4Lines = append(box4Lines, "  No active wireless stations connected yet.")
+		box4Lines = append(box4Lines, styleMuted.Render("  No active wireless stations connected yet."))
 	} else {
 		if m.selectedIdx < 0 {
 			m.selectedIdx = 0
@@ -1379,50 +1594,50 @@ func (m Model) View() string {
 		for i := startClientIdx; i < endClientIdx; i++ {
 			c := m.clients[i]
 			prefix := "  "
-			suffix := ""
 			isSelected := (i == m.selectedIdx && m.focusPane == 0)
 			if isSelected {
 				prefix = "▸ "
 			}
-			if m.filterClientIP == c.IP {
-				suffix += " [FILTERED]"
+			trafficStr := formatBytes(c.RxBytes + c.TxBytes)
+			stateStr := runewidth.Truncate(c.TxBitrate, 10, "")
+			if c.Blocked {
+				stateStr = "[BLOCKED]"
+			} else if m.filterClientIP == c.IP {
+				stateStr = "[FILTER]"
 			}
 
-			line := fmt.Sprintf("%s%-*s %-15s %-17s %-9s %-8s%s",
+			rawLine := fmt.Sprintf("%s%-*s %-15s %-9s %-9s %-10s",
 				prefix,
 				hostW,
 				runewidth.Truncate(c.Hostname, hostW, "…"),
 				c.IP,
-				c.MAC,
 				c.Signal,
-				runewidth.Truncate(c.TxBitrate, 8, ""),
-				suffix,
+				trafficStr,
+				stateStr,
 			)
 			if isSelected {
-				line = lipgloss.NewStyle().Bold(true).Reverse(true).Render(line)
+				if pad := box4InnerW - lipgloss.Width(rawLine); pad > 0 {
+					rawLine += strings.Repeat(" ", pad)
+				}
+				box4Lines = append(box4Lines, styleSelectedRow.Render(rawLine))
+			} else if c.Blocked {
+				box4Lines = append(box4Lines, styleAlert.Render(rawLine))
+			} else {
+				box4Lines = append(box4Lines, rawLine)
 			}
-			box4Lines = append(box4Lines, line)
 		}
 	}
 
-	// Separator to Live Feed
-	box4Lines = append(box4Lines, "")
-
-	// Filter logs by feed mode (All / DNS / SOCK) and optional client IP
-	var displayLogs []string
-	for _, l := range m.logs {
-		if m.feedFilterMode == 1 && !strings.Contains(l, "] DNS ") {
-			continue
-		}
-		if m.feedFilterMode == 2 && !strings.Contains(l, "] SOCK ") {
-			continue
-		}
-		if m.filterClientIP != "" && !strings.Contains(l, m.filterClientIP) {
-			continue
-		}
-		displayLogs = append(displayLogs, l)
+	// Separator / Status banner to Live Feed
+	if m.statusMsg != "" {
+		box4Lines = append(box4Lines, styleWarn.Render("  "+m.statusMsg))
+	} else {
+		box4Lines = append(box4Lines, "")
 	}
-	if len(displayLogs) == 0 && (m.filterClientIP != "" || m.feedFilterMode != 0) {
+
+	// Filter logs by feed mode (All / DNS / SOCK / Blocked), client IP, and search query
+	displayLogs := m.filteredLogs()
+	if len(displayLogs) == 0 && (m.filterClientIP != "" || m.feedFilterMode != 0 || m.searchQuery != "") {
 		displayLogs = append(displayLogs, "No matching activity recorded yet.")
 	}
 
@@ -1441,29 +1656,42 @@ func (m Model) View() string {
 	}
 
 	modeTag := "ALL"
-	if m.feedFilterMode == 1 {
+	switch m.feedFilterMode {
+	case 1:
 		modeTag = "DNS"
-	} else if m.feedFilterMode == 2 {
+	case 2:
 		modeTag = "PROC"
+	case 3:
+		modeTag = "BLOCKED"
 	}
 
-	filterLabel := fmt.Sprintf("LIVE SECURITY & DNS FEED [%s]", modeTag)
+	pauseTag := ""
+	if m.feedPaused {
+		pauseTag = " · PAUSED"
+	}
+	searchTag := ""
+	if m.searchActive {
+		searchTag = fmt.Sprintf(" · /%s_", m.searchQuery)
+	} else if m.searchQuery != "" {
+		searchTag = fmt.Sprintf(" · /%s", m.searchQuery)
+	}
+
+	filterLabel := fmt.Sprintf("LIVE FEED [%s%s%s]", modeTag, pauseTag, searchTag)
 	if m.focusPane == 1 {
 		if m.filterClientIP != "" {
-			filterLabel = fmt.Sprintf("LIVE FEED [FILTERED: %s · %s · SELECTOR %d/%d]", m.filterClientIP, modeTag, currentLogNum, totalLogs)
+			filterLabel = fmt.Sprintf("LIVE FEED [FILTERED: %s · %s · SELECTOR %d/%d%s%s]", m.filterClientIP, modeTag, currentLogNum, totalLogs, pauseTag, searchTag)
 		} else {
-			filterLabel = fmt.Sprintf("LIVE FEED [ACTIVE · %s · SELECTOR %d/%d]", modeTag, currentLogNum, totalLogs)
+			filterLabel = fmt.Sprintf("LIVE FEED [ACTIVE · %s · SELECTOR %d/%d%s%s]", modeTag, currentLogNum, totalLogs, pauseTag, searchTag)
 		}
 	} else if m.filterClientIP != "" {
-		filterLabel = fmt.Sprintf("LIVE FEED [FILTERED: %s · %s · %d items]", m.filterClientIP, modeTag, totalLogs)
+		filterLabel = fmt.Sprintf("LIVE FEED [FILTERED: %s · %s · %d items%s%s]", m.filterClientIP, modeTag, totalLogs, pauseTag, searchTag)
 	}
-	box4Lines = append(box4Lines, filterLabel)
-	box4Lines = append(box4Lines, strings.Repeat("─", box4InnerW))
+	box4Lines = append(box4Lines, styleTabFeed.Render(filterLabel))
+	box4Lines = append(box4Lines, styleMuted.Render(strings.Repeat("─", box4InnerW)))
 
-	// Live Logs with SELECTOR & SCROLLING VIEWPORT
+	// Live Logs with btop-style SELECTOR BAR & VERTICAL SCROLLBAR (↑ █ ↓)
 	remainingLogRows := (box4H_rows(bottomH)) - len(box4Lines)
 	if remainingLogRows > 0 {
-		// Ensure m.selectedLogIdx is always visible in viewport
 		if m.selectedLogIdx < m.logViewportStart {
 			m.logViewportStart = m.selectedLogIdx
 		}
@@ -1481,25 +1709,70 @@ func (m Model) View() string {
 			m.logViewportStart = 0
 		}
 
-		startIdx := m.logViewportStart
-		endIdx := startIdx + remainingLogRows
-		if endIdx > len(displayLogs) {
-			endIdx = len(displayLogs)
+		// Compute proportional btop scrollbar thumb position
+		trackRows := remainingLogRows - 2
+		thumbStart, thumbSize := 0, 0
+		if trackRows > 0 && len(displayLogs) > 0 {
+			thumbSize = max(1, (trackRows*remainingLogRows)/max(len(displayLogs), remainingLogRows))
+			if maxStart > 0 {
+				thumbStart = (m.logViewportStart * (trackRows - thumbSize)) / maxStart
+			}
 		}
 
-		for i := startIdx; i < endIdx; i++ {
-			line := displayLogs[i]
-			isSelected := (i == m.selectedLogIdx && m.focusPane == 1)
-			if isSelected {
-				line = lipgloss.NewStyle().Bold(true).Reverse(true).Render("▸ " + line)
+		logContentW := box4InnerW - 2 // reserve 2 chars on right for " " + scrollbar glyph
+		if logContentW < 10 {
+			logContentW = 10
+		}
+
+		for row := 0; row < remainingLogRows; row++ {
+			idx := m.logViewportStart + row
+			var lineStr string
+			if idx < len(displayLogs) {
+				raw := displayLogs[idx]
+				isSelected := (idx == m.selectedLogIdx && m.focusPane == 1)
+				if isSelected {
+					plain := runewidth.Truncate("▸ "+raw, logContentW, "…")
+					if pad := logContentW - lipgloss.Width(plain); pad > 0 {
+						plain += strings.Repeat(" ", pad)
+					}
+					lineStr = styleSelectedRow.Render(plain)
+				} else {
+					truncated := runewidth.Truncate(raw, logContentW-2, "…")
+					colored := "  " + colorizeLogLine(truncated)
+					if pad := logContentW - lipgloss.Width(colored); pad > 0 {
+						colored += strings.Repeat(" ", pad)
+					}
+					lineStr = colored
+				}
 			} else {
-				line = "  " + line
+				lineStr = strings.Repeat(" ", logContentW)
 			}
-			box4Lines = append(box4Lines, line)
+
+			// Right-edge btop scrollbar glyph
+			var sbGlyph string
+			switch {
+			case row == 0:
+				sbGlyph = styleTabFeed.Render("↑")
+			case row == remainingLogRows-1:
+				sbGlyph = styleTabFeed.Render("↓")
+			default:
+				trackIdx := row - 1
+				if trackIdx >= thumbStart && trackIdx < thumbStart+thumbSize {
+					sbGlyph = styleTabFeed.Render("█")
+				} else {
+					sbGlyph = styleMuted.Render("│")
+				}
+			}
+			box4Lines = append(box4Lines, lineStr+" "+sbGlyph)
 		}
 	}
 
-	box4Str := renderBtopBox(rightW, bottomH, box4Tabs, "", box4Right, box4Lines)
+	box4BottomLeft := "↑↓ select  ↵ filter  K kick  X block"
+	if m.focusPane == 1 {
+		box4BottomLeft = "↑↓ scroll  B sinkhole  / search  Space pause"
+	}
+	box4BottomRight := fmt.Sprintf("%d/%d", currentLogNum, totalLogs)
+	box4Str := renderStyledBtopBox(rightW, bottomH, styleBorderFeed, styleTabFeed, box4Tabs, "", box4Right, box4BottomLeft, box4BottomRight, box4Lines)
 
 	// Join Left and Right Columns
 	bottomSection := lipgloss.JoinHorizontal(lipgloss.Top, leftCol, box4Str)
