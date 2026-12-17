@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muadzhdz/routerd/pkg/hotspot"
 	"github.com/muadzhdz/routerd/pkg/telemetry"
+	"github.com/muesli/termenv"
 )
 
 func TestDashboardNewFeatures(t *testing.T) {
@@ -259,5 +260,47 @@ func TestDashboardInteractiveControlsAndScrollbar(t *testing.T) {
 	}
 	if strings.Join(actions, "|") != strings.Join(expectedActions, "|") {
 		t.Errorf("unexpected IPC actions: got %v, want %v", actions, expectedActions)
+	}
+}
+
+func TestDashboardExactGeometryWithANSIColors(t *testing.T) {
+	origProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	defer lipgloss.SetColorProfile(origProfile)
+
+	sizes := [][2]int{{80, 24}, {100, 32}, {140, 40}, {200, 50}}
+	for _, sz := range sizes {
+		m := NewModel(Config{
+			WANIface:       "wlp2s0",
+			WANIP:          "10.100.15.84",
+			XDPStatus:      "DISABLED",
+			DNSActive:      true,
+			DNSRules:       89099,
+			DNSUpstreams:   "https://1.1.1.1/dns-query, tls://9.9.9.9:853",
+			HotspotActive:  true,
+			HotspotHealthy: true,
+			SSID:           "test-ap",
+			APMAC:          "aa:bb:cc:dd:ee:ff",
+			APChannel:      44,
+			APBand:         "5 GHz",
+			APGateway:      "10.42.0.1",
+		})
+		m.width = sz[0]
+		m.height = sz[1]
+		m.logs = []string{
+			"[22:43:12] SOCK redis-cli      -> 127.0.0.1:6379 (PID 2855116)",
+			"[22:43:13] DNS 10.42.0.10:5301 -> ads.doubleclick.net (blocked) (0ms) [OK]",
+		}
+
+		v := m.View()
+		lines := strings.Split(v, "\n")
+		if len(lines) != sz[1] {
+			t.Errorf("%dx%d: expected exact %d lines, got %d", sz[0], sz[1], sz[1], len(lines))
+		}
+		for i, line := range lines {
+			if w := lipgloss.Width(line); w > sz[0] {
+				t.Errorf("%dx%d: line %d visual width %d exceeds %d", sz[0], sz[1], i, w, sz[0])
+			}
+		}
 	}
 }

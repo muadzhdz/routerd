@@ -7,6 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
 	"github.com/muadzhdz/routerd/pkg/dns"
 	"github.com/muadzhdz/routerd/pkg/engine"
@@ -460,16 +461,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case processMsg:
 		ev := engine.ProcessEvent(msg)
-		srcIP := "127.0.0.1"
-		if m.cfg.WANIP != "" {
-			srcIP = m.cfg.WANIP
-		}
-		logLine := fmt.Sprintf("[%s] SOCK %-15s -> %s:%d [%s] (PID: %d)",
+		logLine := fmt.Sprintf("[%s] SOCK %-14s -> %s:%d (PID %d)",
 			time.Now().Format("15:04:05"),
-			srcIP,
+			runewidth.Truncate(ev.Comm, 14, "…"),
 			ev.DestIP.String(),
 			ev.DestPort,
-			ev.Comm,
 			ev.PID,
 		)
 		m.addLog(logLine)
@@ -885,7 +881,7 @@ func renderStyledBtopBox(width, height int, borderStyle, tabStyle lipgloss.Style
 		sb.WriteString(borderStyle.Render("╮") + "\n")
 	}
 
-	// 2. Middle content lines
+	// 2. Middle content lines (ANSI-aware truncation guarantees zero line wrapping)
 	innerWidth := width - 4
 	innerRows := height - 2
 	for r := 0; r < innerRows; r++ {
@@ -895,7 +891,7 @@ func renderStyledBtopBox(width, height int, borderStyle, tabStyle lipgloss.Style
 		}
 		lineW := lipgloss.Width(line)
 		if lineW > innerWidth {
-			line = runewidth.Truncate(line, innerWidth, "…")
+			line = ansi.Truncate(line, innerWidth, "…")
 			lineW = lipgloss.Width(line)
 		}
 		pad := innerWidth - lineW
@@ -1087,13 +1083,16 @@ func renderEbpfBox(width, height int, currTime string, uptime time.Duration, cfg
 		return renderStyledBtopBox(width, height, styleBorderEbpf, styleTab, []string{"¹ebpf", "tcx"}, currTime, "", "", "", nil)
 	}
 
-	// 1. Split: 50% Braille Waveform (left) + 50% Framed Kernel Engine Sub-box (right)
-	matrixW := int(float64(innerW) * 0.48)
-	if matrixW < 42 {
-		matrixW = 42
+	// 1. Widescreen btop ¹cpu split: wide left Braille graph + right framed Kernel Engine sub-box
+	matrixW := 50
+	if innerW < 100 {
+		matrixW = int(float64(innerW) * 0.48)
 	}
-	if matrixW > innerW-14 {
-		matrixW = innerW - 14
+	if matrixW < 40 {
+		matrixW = 40
+	}
+	if matrixW > innerW-16 {
+		matrixW = innerW - 16
 	}
 	graphSectionW := innerW - matrixW - 2
 	if graphSectionW < 10 {
@@ -1810,21 +1809,17 @@ func (m Model) View() string {
 	// Join Left and Right Columns
 	bottomSection := lipgloss.JoinHorizontal(lipgloss.Top, leftCol, box4Str)
 
-	// ==========================================
-	// 3. FOOTER LINE (btop style, centered)
-	// ==========================================
-	footerStyle := lipgloss.NewStyle().
-		Faint(true).
-		Width(totalW).
-		Align(lipgloss.Center)
+	// 3. FOOTER LINE (single line, exact width, never wraps)
 	quitAction := "quit"
 	if m.cfg.IsRemoteClient {
 		quitAction = "detach"
 	}
-	footerMsg := fmt.Sprintf("tab focus   ↑/↓ select   ↵ filter   1/2/3 feed   b/n net   c clear   ? help   q %s", quitAction)
-	if m.focusPane == 1 {
-		footerMsg = fmt.Sprintf("tab focus   ↑/↓ scroll   PgUp/PgDn page   1/2/3 feed   b/n net   c clear   ? help   q %s", quitAction)
-	}
+	footerMsg := fmt.Sprintf("tab focus   ↑/↓ select   ↵ filter   1-4 mode   / search   Space pause   b/n net   ? help   q %s", quitAction)
+	footerMsg = runewidth.Truncate(footerMsg, totalW, "…")
+	footerStyle := lipgloss.NewStyle().
+		Faint(true).
+		Width(totalW).
+		Align(lipgloss.Center)
 	footer := footerStyle.Render(footerMsg)
 
 	return lipgloss.JoinVertical(lipgloss.Left, topBoxStr, bottomSection, footer)
