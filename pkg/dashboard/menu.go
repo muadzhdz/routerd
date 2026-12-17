@@ -174,6 +174,36 @@ func (m Model) renderMainMenuOverlay(totalW, totalH int) string {
 	return fitOverlayCanvas(body, totalW, totalH)
 }
 
+func (m *Model) toggleXDPPort(port uint16) {
+	if m.portBlocked == nil {
+		m.portBlocked = make(map[uint16]bool)
+	}
+	currentlyBlocked := m.portBlocked[port]
+	action := "block"
+	if currentlyBlocked {
+		action = "unblock"
+	}
+	portStr := fmt.Sprintf("%d", port)
+	if m.cfg.ActionFunc != nil {
+		out, err := m.cfg.ActionFunc("ports", action, portStr)
+		if err != nil {
+			m.statusMsg = err.Error()
+			return
+		}
+		m.statusMsg = out
+	} else {
+		m.statusMsg = fmt.Sprintf("Port %d set to %s", port, action)
+	}
+	m.portBlocked[port] = !currentlyBlocked
+}
+
+func (m Model) portStateLabel(port uint16) string {
+	if m.portBlocked != nil && m.portBlocked[port] {
+		return "BLOCKED"
+	}
+	return "OPEN"
+}
+
 type optionItem struct {
 	name  string
 	value string
@@ -240,14 +270,14 @@ func (m Model) optionsForTab(tab int) []optionItem {
 			{
 				key:   "port_8080",
 				name:  "XDP block TCP 8080",
-				value: "Toggle (Enter)",
-				desc:  "Press Enter or Left/Right to toggle TCP port 8080 in the live kernel eBPF blocked_ports hash map via Unix socket IPC.",
+				value: m.portStateLabel(8080),
+				desc:  "Press Enter or Left/Right to toggle TCP port 8080 (BLOCKED / OPEN) in the live kernel eBPF blocked_ports hash map via Unix socket IPC.",
 			},
 			{
 				key:   "port_445",
 				name:  "XDP block TCP 445",
-				value: "Toggle (Enter)",
-				desc:  "Press Enter or Left/Right to toggle SMB TCP port 445 in the live kernel eBPF blocked_ports hash map via Unix socket IPC.",
+				value: m.portStateLabel(445),
+				desc:  "Press Enter or Left/Right to toggle SMB TCP port 445 (BLOCKED / OPEN) in the live kernel eBPF blocked_ports hash map via Unix socket IPC.",
 			},
 		}
 	case 2: // dns

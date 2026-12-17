@@ -130,6 +130,7 @@ type Model struct {
 	optCursor        int
 	helpScroll       int
 	useBlockGraph    bool
+	portBlocked      map[uint16]bool
 	maxLogs          int
 	selectedIdx      int
 	selectedLogIdx   int
@@ -214,6 +215,7 @@ func NewModel(cfg Config) Model {
 		collector:    col,
 		startTime:    time.Now(),
 		maxLogs:      500,
+		portBlocked:  map[uint16]bool{8080: true},
 		clampHistory: make([]int, histLen),
 		dnsHistory:   make([]int, histLen),
 		rxHistory:    make([]int, histLen),
@@ -331,21 +333,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						case "feed_mode":
 							m.feedFilterMode = (m.feedFilterMode + 1) % 4
 						case "port_8080":
-							if m.cfg.ActionFunc != nil {
-								if out, err := m.cfg.ActionFunc("ports", "block", "8080"); err == nil {
-									m.statusMsg = out
-								} else {
-									m.statusMsg = err.Error()
-								}
-							}
+							m.toggleXDPPort(8080)
 						case "port_445":
-							if m.cfg.ActionFunc != nil {
-								if out, err := m.cfg.ActionFunc("ports", "block", "445"); err == nil {
-									m.statusMsg = out
-								} else {
-									m.statusMsg = err.Error()
-								}
-							}
+							m.toggleXDPPort(445)
 						}
 					}
 				case "q", "ctrl+c":
@@ -1228,8 +1218,75 @@ func renderBidirectionalBraille(width, height int, topData, botData []int, maxTo
 	return lines
 }
 
+// renderBidirectionalBlocks generates solid vertical block waveforms when Graph symbol is set to "blocks".
+func renderBidirectionalBlocks(width, height int, topData, botData []int, maxTop, maxBot int) []string {
+	if maxTop <= 0 {
+		maxTop = 10
+	}
+	if maxBot <= 0 {
+		maxBot = 10
+	}
+	if width <= 0 || height <= 2 {
+		return make([]string, height)
+	}
+
+	mid := height / 2
+	topRows := mid
+	botRows := height - 1 - mid
+	topLevels := make([]int, width)
+	botLevels := make([]int, width)
+
+	for i := 0; i < width; i++ {
+		dataIdx := len(topData) - width + i
+		vt, vb := 0, 0
+		if dataIdx >= 0 && dataIdx < len(topData) {
+			vt = topData[dataIdx]
+		}
+		if dataIdx >= 0 && dataIdx < len(botData) {
+			vb = botData[dataIdx]
+		}
+		topLevels[i] = int(float64(vt) / float64(maxTop) * float64(topRows))
+		if topLevels[i] > topRows {
+			topLevels[i] = topRows
+		}
+		botLevels[i] = int(float64(vb) / float64(maxBot) * float64(botRows))
+		if botLevels[i] > botRows {
+			botLevels[i] = botRows
+		}
+	}
+
+	lines := make([]string, height)
+	for r := 0; r < height; r++ {
+		var sb strings.Builder
+		switch {
+		case r < mid:
+			threshold := mid - r
+			for c := 0; c < width; c++ {
+				if topLevels[c] >= threshold {
+					sb.WriteRune('█')
+				} else {
+					sb.WriteRune(' ')
+				}
+			}
+		case r == mid:
+			sb.WriteString(strings.Repeat("┄", width))
+		default:
+			threshold := r - mid
+			for c := 0; c < width; c++ {
+				if botLevels[c] >= threshold {
+					sb.WriteRune('█')
+				} else {
+					sb.WriteRune(' ')
+				}
+			}
+		}
+		lines[r] = sb.String()
+	}
+	return lines
+}
+
 // renderEbpfBox renders Box 1 in authentic btop ¹cpu layout: left bidirectional Braille graph with center divider + right framed Kernel Engine sub-box.
-func renderEbpfBox(width, height int, currTime string, uptime time.Duration, cfg Config,
+func renderEbpfBox(width, height int, currTime string, uptime time.Duration, cfg Config, useBlocks bool,
 	clampRate, peakClampRate int, totalClamp uint64, clampHistory []int,
 	dnsRate, peakDNSRate int, totalDNS uint64, avgDNSLatency time.Duration, dnsHistory []int,
 	helloRate int, totalHello uint64, totalDrops uint64) string {
@@ -1269,7 +1326,12 @@ func renderEbpfBox(width, height int, currTime string, uptime time.Duration, cfg
 	if graphH < 3 {
 		graphH = 3
 	}
-	brailleLines := renderBidirectionalBraille(graphSectionW, graphH, clampHistory, dnsHistory, maxClamp, maxDNS)
+	var brailleLines []string
+	if useBlocks {
+		brailleLines = renderBidirectionalBlocks(graphSectionW, graphH, clampHistory, dnsHistory, maxClamp, maxDNS)
+	} else {
+		brailleLines = renderBidirectionalBraille(graphSectionW, graphH, clampHistory, dnsHistory, maxClamp, maxDNS)
+	}
 
 	// 2. Build Framed Inner Sub-Box (just like btop's CPU model sub-box)
 	xdpStatus := cfg.XDPStatus
@@ -1384,8 +1446,8 @@ func renderEbpfBox(width, height int, currTime string, uptime time.Duration, cfg
 	return renderStyledBtopBox(width, height, styleBorderEbpf, styleTab, topTabs, currTime, topRight, "", "", contentLines)
 }
 
-// renderBtopNetBox renders Box 3 in authentic btop ³net layout: full-height dual-color Braille graph + rounded floating download/upload legend sub-box.
-func renderBtopNetBox(width, height int, modeLabel, ifaceName, ipStr string, rxRate, txRate, rxPeak, txPeak, totalRx, totalTx uint64, rxHist, txHist []int) string {
+// renderBtopNetBox renders Box 3 in authentic btop ³net layout: full-height dual-color Braille/block graph + rounded floating download/upload legend sub-box.
+func renderBtopNetBox(width, height int, modeLabel, ifaceName, ipStr string, useBlocks bool, rxRate, txRate, rxPeak, txPeak, totalRx, totalTx uint64, rxHist, txHist []int) string {
 	innerW := width - 4
 	innerH := height - 2
 	tabs := []string{"³net", modeLabel + ": " + ipStr}
@@ -1441,7 +1503,12 @@ func renderBtopNetBox(width, height int, modeLabel, ifaceName, ipStr string, rxR
 		maxTx = 10
 	}
 
-	brailleLines := renderBidirectionalBraille(graphW, innerH, rxHist, txHist, maxRx, maxTx)
+	var brailleLines []string
+	if useBlocks {
+		brailleLines = renderBidirectionalBlocks(graphW, innerH, rxHist, txHist, maxRx, maxTx)
+	} else {
+		brailleLines = renderBidirectionalBraille(graphW, innerH, rxHist, txHist, maxRx, maxTx)
+	}
 
 	var contentLines []string
 	legendStart := (innerH - len(legend)) / 2
@@ -1651,7 +1718,7 @@ func (m Model) View() string {
 		topHeight = 11
 	}
 
-	topBoxStr := renderEbpfBox(totalW, topHeight, currTime, uptime, m.cfg,
+	topBoxStr := renderEbpfBox(totalW, topHeight, currTime, uptime, m.cfg, m.useBlockGraph,
 		m.clampRate, m.peakClampRate, m.totalClampCount, m.clampHistory,
 		m.dnsRate, m.peakDNSRate, m.totalDNSCount, m.avgDNSLatency, m.dnsHistory,
 		m.helloRate, m.totalHelloCount, m.totalDropCount)
@@ -1710,7 +1777,7 @@ func (m Model) View() string {
 		netTxHist = m.txHistory
 	}
 
-	box3Str := renderBtopNetBox(leftW, box3H, netModeLabel, netIface, netIP,
+	box3Str := renderBtopNetBox(leftW, box3H, netModeLabel, netIface, netIP, m.useBlockGraph,
 		netRxRate, netTxRate, netRxPeak, netTxPeak, netTotalRx, netTotalTx, netRxHist, netTxHist)
 
 	leftCol := lipgloss.JoinVertical(lipgloss.Left, box2Str, box3Str)
