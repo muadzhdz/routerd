@@ -2,7 +2,7 @@
 
 All notable changes to `routerd` are documented in this file.
 
-## Unreleased
+## routerd v1.3.0 (#2)
 
 ### Fixed
 - Bind DNS explicitly to `127.0.0.1:53` and AP gateway (`10.42.0.1:53`) instead of `0.0.0.0:53` to avoid collisions with `systemd-resolved`, Docker, and libvirt.
