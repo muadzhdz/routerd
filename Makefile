@@ -15,14 +15,18 @@ LDFLAGS := -s -w \
 	-X main.GitCommit=$(COMMIT) \
 	-X main.BuildDate=$(DATE)
 
-.PHONY: all build clean test check-deps install uninstall status help
+.PHONY: all build clean test coverage lint generate-bpf verify-bpf check-deps install uninstall status help
 
 all: build
 
 help:
 	@echo "routerd Makefile target options:"
 	@echo "  make build        - Compile optimized, stripped static binary"
-	@echo "  make test         - Run entire unit test suite"
+	@echo "  make test         - Run entire unit test suite with race detector"
+	@echo "  make coverage     - Run unit tests and print statement coverage"
+	@echo "  make lint         - Check gofmt formatting and run go vet"
+	@echo "  make generate-bpf - Recompile bpf/xdp_prog.c into Go bindings"
+	@echo "  make verify-bpf   - Verify bpf/xdp_prog.c compiles cleanly for BPF"
 	@echo "  make check-deps   - Verify required Linux tools (hostapd, dnsmasq, iptables, etc.)"
 	@echo "  make install      - Install binary, systemd unit, and config (requires sudo)"
 	@echo "  make uninstall    - Remove binary and systemd service (preserves config)"
@@ -39,7 +43,25 @@ build:
 
 test:
 	@echo "==> Running test suite..."
-	$(GO) test -count=1 -v ./...
+	$(GO) test -race -count=1 ./...
+
+coverage:
+	@echo "==> Running test suite with coverage..."
+	$(GO) test -race -cover -count=1 ./...
+
+lint:
+	@echo "==> Checking gofmt and go vet..."
+	@test -z "$$(gofmt -l .)" || (echo "Unformatted files:"; gofmt -l .; exit 1)
+	$(GO) vet ./...
+
+generate-bpf:
+	@echo "==> Generating eBPF Go bindings..."
+	$(GO) generate ./pkg/engine/bpf/...
+
+verify-bpf:
+	@echo "==> Verifying eBPF C compilation..."
+	clang -O2 -g -target bpf -I./bpf -I/usr/include -c bpf/xdp_prog.c -o /tmp/routerd_bpf_verify.o
+	rm -f /tmp/routerd_bpf_verify.o
 
 check-deps:
 	@echo "==> Checking runtime dependencies on this machine..."
