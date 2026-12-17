@@ -7,33 +7,35 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
-  test:
-    name: Build, Vet & Race Detector
+  verify:
+    name: Lint, Vet, BPF, and Race Tests
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: '1.25.0'
           cache: true
 
-      - name: Download & Verify Dependencies
+      - name: Install BPF Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libbpf-dev linux-libc-dev
+
+      - name: Verify Go Modules
         run: |
           go mod download
           go mod verify
 
-      - name: Compile Static Binary
-        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o routerd .
-
-      - name: Static Code Analysis (go vet)
-        run: go vet ./...
-
-      - name: Gofmt Formatting Check
+      - name: Check Formatting (gofmt)
         run: |
           UNFORMATTED=$(gofmt -l .)
           if [ -n "$UNFORMATTED" ]; then
@@ -42,5 +44,45 @@ jobs:
             exit 1
           fi
 
-      - name: Run Unit Tests with Race Detector
-        run: go test -race -count=1 -v ./...
+      - name: Static Analysis (go vet)
+        run: go vet ./...
+
+      - name: Verify eBPF Compilation
+        run: |
+          clang -O2 -g -target bpf -I./bpf -I/usr/include -I/usr/include/x86_64-linux-gnu -c bpf/xdp_prog.c -o /tmp/xdp_verify.o
+          rm -f /tmp/xdp_verify.o
+
+      - name: Unit Tests with Race Detector and Coverage
+        run: |
+          go test -race -coverprofile=coverage.out -count=1 ./...
+          go tool cover -func=coverage.out | tail -n 1
+
+      - name: Vulnerability Check (govulncheck)
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  build:
+    name: Cross-Arch Static Build (${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    needs: verify
+    strategy:
+      matrix:
+        goarch: [ amd64, arm64 ]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.0'
+          cache: true
+
+      - name: Build Static Binary
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          go build -trimpath -ldflags="-s -w" -o routerd-linux-${{ matrix.goarch }} .
+          ls -lh routerd-linux-${{ matrix.goarch }}
