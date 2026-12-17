@@ -234,3 +234,16 @@ func TestConfigPrecedence(t *testing.T) {
 		}
 	})
 }
+
+func TestUnknownPositionalArgumentRejected(t *testing.T) {
+	_, err := parseCLIOptions([]string{"unknowncmd"})
+	if err == nil {
+		t.Fatal("expected error for unknown positional argument, got nil")
+	}
+}
+
+func TestHandleHelpSubcommand(t *testing.T) {
+	if !handleCLICommands([]string{"routerd", "help"}) {
+		t.Fatal("expected 'help' subcommand to be handled")
+	}
+}
