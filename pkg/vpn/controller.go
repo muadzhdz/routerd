@@ -130,7 +130,16 @@ func (c *Controller) Start() (string, error) {
 	c.active = true
 
 	// Apply policy routing and disable strict reverse-path filtering
-	c.setupPolicyRouting()
+	if err := c.setupPolicyRouting(); err != nil {
+		c.cleanupPolicyRouting()
+		_ = exec.Command("wg-quick", "down", runtimeConf).Run()
+		_ = os.Remove(runtimeConf)
+		_ = exec.Command("ip", "link", "del", "dev", iface).Run()
+		c.active = false
+		c.ifaceName = ""
+		c.runtimeConf = ""
+		return "", fmt.Errorf("failed to apply VPN policy routing: %w", err)
+	}
 
 	log.Printf("SUCCESS: WireGuard VPN ACTIVE on interface [%s]!", iface)
 	return iface, nil
@@ -167,7 +176,14 @@ func (c *Controller) Stop() error {
 	return nil
 }
 
-func (c *Controller) setupPolicyRouting() {
+func (c *Controller) setupPolicyRouting() error {
+	runCmd := func(name string, args ...string) error {
+		if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%s %v failed: %s (%w)", name, args, strings.TrimSpace(string(out)), err)
+		}
+		return nil
+	}
+
 	ap := c.cfg.APInterface
 	apExists := false
 	if ap != "" {
@@ -175,7 +191,9 @@ func (c *Controller) setupPolicyRouting() {
 			apExists = true
 			c.origRPAP = readSysctl(fmt.Sprintf("/proc/sys/net/ipv4/conf/%s/rp_filter", ap))
 			writeSysctl(fmt.Sprintf("/proc/sys/net/ipv4/conf/%s/rp_filter", ap), "0")
-			_ = exec.Command("ip", "rule", "add", "iif", ap, "table", wireguardTable).Run()
+			if err := runCmd("ip", "rule", "add", "iif", ap, "table", wireguardTable); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -185,17 +203,28 @@ func (c *Controller) setupPolicyRouting() {
 
 	if c.ifaceName != "" {
 		// Masquerade outbound traffic over VPN tunnel
-		_ = exec.Command("iptables", "-t", "nat", "-I", "POSTROUTING", "1", "-o", c.ifaceName, "-j", "MASQUERADE").Run()
+		if err := runCmd("iptables", "-t", "nat", "-I", "POSTROUTING", "1", "-o", c.ifaceName, "-j", "MASQUERADE"); err != nil {
+			return err
+		}
 		// Clamp TCP MSS to PMTU to avoid MTU blackholes across WireGuard tunnel
-		_ = exec.Command("iptables", "-t", "mangle", "-I", "FORWARD", "1", "-o", c.ifaceName, "-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu").Run()
-		_ = exec.Command("iptables", "-t", "mangle", "-I", "FORWARD", "1", "-i", c.ifaceName, "-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu").Run()
+		if err := runCmd("iptables", "-t", "mangle", "-I", "FORWARD", "1", "-o", c.ifaceName, "-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"); err != nil {
+			return err
+		}
+		if err := runCmd("iptables", "-t", "mangle", "-I", "FORWARD", "1", "-i", c.ifaceName, "-p", "tcp", "-m", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"); err != nil {
+			return err
+		}
 
 		if apExists {
 			// Forwarding rules between AP and VPN interface
-			_ = exec.Command("iptables", "-I", "FORWARD", "1", "-i", ap, "-o", c.ifaceName, "-j", "ACCEPT").Run()
-			_ = exec.Command("iptables", "-I", "FORWARD", "1", "-i", c.ifaceName, "-o", ap, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT").Run()
+			if err := runCmd("iptables", "-I", "FORWARD", "1", "-i", ap, "-o", c.ifaceName, "-j", "ACCEPT"); err != nil {
+				return err
+			}
+			if err := runCmd("iptables", "-I", "FORWARD", "1", "-i", c.ifaceName, "-o", ap, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
 func (c *Controller) cleanupPolicyRouting() {
