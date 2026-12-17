@@ -330,7 +330,12 @@ func main() {
 			DNSEventChan:     dnsCh,
 			ProcessEventChan: client.ProcessEvents(),
 			IsRemoteClient:   true,
-			ShutdownFunc:     func() { _ = client.Close() },
+			ActionFunc: func(cmd string, args ...string) (string, error) {
+				actCtx, actCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer actCancel()
+				return client.SendCommand(actCtx, cmd, args...)
+			},
+			ShutdownFunc: func() { _ = client.Close() },
 		}
 
 		p := tea.NewProgram(dashboard.NewModel(dashCfg), tea.WithAltScreen())
@@ -608,6 +613,70 @@ func main() {
 		return strings.TrimSpace(sb.String()), nil
 	})
 
+	handleControlAction := func(cmd string, args []string) (string, error) {
+		switch cmd {
+		case "kick":
+			if !hotspotActive || hotspotCtrl == nil {
+				return "", fmt.Errorf("hotspot is not active")
+			}
+			if len(args) < 1 {
+				return "", fmt.Errorf("missing client MAC")
+			}
+			if err := hotspotCtrl.KickClient(args[0]); err != nil {
+				return "", err
+			}
+			return "Kicked station " + args[0], nil
+		case "block_client":
+			if !hotspotActive || hotspotCtrl == nil {
+				return "", fmt.Errorf("hotspot is not active")
+			}
+			if len(args) < 1 {
+				return "", fmt.Errorf("missing client MAC")
+			}
+			if err := hotspotCtrl.BlockClient(args[0]); err != nil {
+				return "", err
+			}
+			return "Blocked client " + args[0], nil
+		case "unblock_client":
+			if !hotspotActive || hotspotCtrl == nil {
+				return "", fmt.Errorf("hotspot is not active")
+			}
+			if len(args) < 1 {
+				return "", fmt.Errorf("missing client MAC")
+			}
+			if err := hotspotCtrl.UnblockClient(args[0]); err != nil {
+				return "", err
+			}
+			return "Unblocked client " + args[0], nil
+		case "dns_block":
+			if dnsServer == nil || dnsServer.Filter() == nil {
+				return "", fmt.Errorf("DNS filter is disabled")
+			}
+			if len(args) < 1 {
+				return "", fmt.Errorf("missing domain")
+			}
+			dnsServer.Filter().Add(args[0])
+			return "Sinkholed domain " + args[0], nil
+		case "dns_unblock":
+			if dnsServer == nil || dnsServer.Filter() == nil {
+				return "", fmt.Errorf("DNS filter is disabled")
+			}
+			if len(args) < 1 {
+				return "", fmt.Errorf("missing domain")
+			}
+			dnsServer.Filter().Remove(args[0])
+			return "Unblocked domain " + args[0], nil
+		default:
+			return "", fmt.Errorf("unknown action: %s", cmd)
+		}
+	}
+	for _, actionName := range []string{"kick", "block_client", "unblock_client", "dns_block", "dns_unblock"} {
+		name := actionName
+		ipcServer.RegisterCommandHandler(name, func(args []string) (string, error) {
+			return handleControlAction(name, args)
+		})
+	}
+
 	if err := ipcServer.Start(); err != nil {
 		log.Printf("Warning: Failed to start IPC server: %v", err)
 	} else {
@@ -699,6 +768,9 @@ func main() {
 			StatsProvider:    eng,
 			DNSEventChan:     dnsServer.Events(),
 			ProcessEventChan: eng.ProcessEvents(),
+			ActionFunc: func(cmd string, args ...string) (string, error) {
+				return handleControlAction(cmd, args)
+			},
 		}
 
 		p := tea.NewProgram(dashboard.NewModel(dashCfg), tea.WithAltScreen())

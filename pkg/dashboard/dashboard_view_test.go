@@ -199,3 +199,65 @@ func TestDashboardNoHardcodedFakeValues(t *testing.T) {
 		t.Error("expected Esc to close help overlay")
 	}
 }
+
+func TestDashboardInteractiveControlsAndScrollbar(t *testing.T) {
+	var actions []string
+	m := NewModel(Config{
+		WANIface:      "wlp2s0",
+		HotspotActive: true,
+		SSID:          "lab",
+		ActionFunc: func(cmd string, args ...string) (string, error) {
+			actions = append(actions, cmd+":"+strings.Join(args, ","))
+			return "ok " + cmd, nil
+		},
+	})
+	m.width = 140
+	m.height = 36
+	m.clients = []hotspot.ConnectedClient{
+		{MAC: "aa:bb:cc:dd:ee:ff", IP: "10.42.0.10", Hostname: "Phone", Signal: "-50 dBm", RxBytes: 4096, TxBytes: 2048},
+	}
+	m.logs = []string{
+		"[12:00:01] DNS 10.42.0.1:5300 -> example.com (5ms) [OK]",
+		"[12:00:02] DNS 10.42.0.10:5301 -> ads.tracker.com (blocked) (0ms) [OK]",
+	}
+
+	// Exact IP filter must not confuse 10.42.0.1 with 10.42.0.10
+	if matchesClientIP(m.logs[1], "10.42.0.1") {
+		t.Error("exact IP filter matched prefix 10.42.0.1 against 10.42.0.10")
+	}
+	if !matchesClientIP(m.logs[1], "10.42.0.10") {
+		t.Error("exact IP filter should match 10.42.0.10")
+	}
+
+	// Kick (K) and Block (X) in Stations pane
+	m1, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'K'}})
+	m2, _ := m1.(Model).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'X'}})
+	model2 := m2.(Model)
+	if !model2.clients[0].Blocked {
+		t.Error("expected client to be marked Blocked after 'X'")
+	}
+
+	// Switch to Live Feed (Tab), filter Blocked (4), Sinkhole domain (B), Pause (Space)
+	m3, _ := model2.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m4, _ := m3.(Model).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'4'}})
+	m5, _ := m4.(Model).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'B'}})
+	m6, _ := m5.(Model).Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
+	model6 := m6.(Model)
+	if !model6.feedPaused {
+		t.Error("expected feedPaused=true after Space")
+	}
+
+	v := model6.View()
+	if !strings.Contains(v, "↑") || !strings.Contains(v, "↓") || !strings.Contains(v, "1/1") {
+		t.Errorf("expected btop scrollbar arrows and counter in view")
+	}
+
+	expectedActions := []string{
+		"kick:aa:bb:cc:dd:ee:ff",
+		"block_client:aa:bb:cc:dd:ee:ff",
+		"dns_block:ads.tracker.com",
+	}
+	if strings.Join(actions, "|") != strings.Join(expectedActions, "|") {
+		t.Errorf("unexpected IPC actions: got %v, want %v", actions, expectedActions)
+	}
+}

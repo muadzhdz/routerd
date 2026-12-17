@@ -37,16 +37,17 @@ type Config struct {
 
 // Controller manages the lifecycle of hostapd, dnsmasq, and iptables NAT with LIFO rollback.
 type Controller struct {
-	cfg        Config
-	mu         sync.Mutex
-	running    bool
-	healthy    bool
-	channel    int
-	hwMode     string
-	apMAC      string
-	cleanups   []func()
-	hostapdCmd *exec.Cmd
-	dnsmasqCmd *exec.Cmd
+	cfg         Config
+	mu          sync.Mutex
+	running     bool
+	healthy     bool
+	channel     int
+	hwMode      string
+	apMAC       string
+	blockedMACs map[string]bool
+	cleanups    []func()
+	hostapdCmd  *exec.Cmd
+	dnsmasqCmd  *exec.Cmd
 }
 
 // ValidatePassphrase checks that a WPA2-PSK passphrase meets IEEE 802.11i length rules (8-63 chars).
@@ -104,7 +105,8 @@ func NewController(cfg Config) *Controller {
 		cfg.RunDir = defaultRunDir
 	}
 	return &Controller{
-		cfg: cfg,
+		cfg:         cfg,
+		blockedMACs: make(map[string]bool),
 	}
 }
 
@@ -421,7 +423,75 @@ func (c *Controller) GetConnectedClients() ([]ConnectedClient, error) {
 		stats = ParseStationDump(string(out))
 	}
 
-	return MergeClientStats(leases, stats), nil
+	clients := MergeClientStats(leases, stats)
+	c.mu.Lock()
+	for i := range clients {
+		if c.blockedMACs[strings.ToLower(clients[i].MAC)] {
+			clients[i].Blocked = true
+		}
+	}
+	c.mu.Unlock()
+	return clients, nil
+}
+
+// KickClient forcefully disconnects a wireless station from the AP interface.
+func (c *Controller) KickClient(mac string) error {
+	hw, err := net.ParseMAC(strings.TrimSpace(mac))
+	if err != nil {
+		return fmt.Errorf("invalid MAC address %q: %w", mac, err)
+	}
+	c.mu.Lock()
+	running := c.running
+	ap := c.cfg.APInterface
+	c.mu.Unlock()
+	if !running {
+		return errors.New("hotspot is not active")
+	}
+	if out, err := exec.Command("iw", "dev", ap, "station", "del", hw.String()).CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to kick station %s: %s (%w)", hw.String(), strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// BlockClient drops all forwarded internet traffic from a wireless client MAC address.
+func (c *Controller) BlockClient(mac string) error {
+	hw, err := net.ParseMAC(strings.TrimSpace(mac))
+	if err != nil {
+		return fmt.Errorf("invalid MAC address %q: %w", mac, err)
+	}
+	norm := strings.ToLower(hw.String())
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.running {
+		return errors.New("hotspot is not active")
+	}
+	if c.blockedMACs[norm] {
+		return nil
+	}
+	if out, err := exec.Command("iptables", "-I", "FORWARD", "1", "-i", c.cfg.APInterface, "-m", "mac", "--mac-source", norm, "-j", "DROP").CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to block client %s: %s (%w)", norm, strings.TrimSpace(string(out)), err)
+	}
+	c.blockedMACs[norm] = true
+	return nil
+}
+
+// UnblockClient restores forwarded internet traffic for a previously blocked client MAC address.
+func (c *Controller) UnblockClient(mac string) error {
+	hw, err := net.ParseMAC(strings.TrimSpace(mac))
+	if err != nil {
+		return fmt.Errorf("invalid MAC address %q: %w", mac, err)
+	}
+	norm := strings.ToLower(hw.String())
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.blockedMACs[norm] {
+		return nil
+	}
+	_ = exec.Command("iptables", "-D", "FORWARD", "-i", c.cfg.APInterface, "-m", "mac", "--mac-source", norm, "-j", "DROP").Run()
+	delete(c.blockedMACs, norm)
+	return nil
 }
 
 // IsHealthy returns true if the hotspot and its child processes are running normally.
@@ -456,6 +526,10 @@ func (c *Controller) Close() error {
 	c.healthy = false
 
 	log.Println("HOTSPOT: Stopping Wi-Fi Hotspot and cleaning up NAT in LIFO order...")
+	for mac := range c.blockedMACs {
+		_ = exec.Command("iptables", "-D", "FORWARD", "-i", c.cfg.APInterface, "-m", "mac", "--mac-source", mac, "-j", "DROP").Run()
+	}
+	c.blockedMACs = make(map[string]bool)
 	c.rollback()
 	log.Println("SUCCESS: Hotspot & NAT cleaned up safely!")
 	return nil
