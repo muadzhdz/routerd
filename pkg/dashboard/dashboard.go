@@ -7,6 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
 	"github.com/muadzhdz/routerd/pkg/dns"
 	"github.com/muadzhdz/routerd/pkg/engine"
@@ -16,12 +17,44 @@ import (
 
 var sparkBlocks = []rune{' ', ' ', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
 
+// Adaptive ANSI 16-color palette that inherits the user's terminal theme (like btop).
+var (
+	styleBorder      = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	styleBorderEbpf  = lipgloss.NewStyle().Foreground(lipgloss.Color("4"))
+	styleBorderAP    = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
+	styleBorderNet   = lipgloss.NewStyle().Foreground(lipgloss.Color("5"))
+	styleBorderFeed  = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
+	styleTab         = lipgloss.NewStyle().Foreground(lipgloss.Color("6")).Bold(true)
+	styleTabAP       = lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Bold(true)
+	styleTabNet      = lipgloss.NewStyle().Foreground(lipgloss.Color("5")).Bold(true)
+	styleTabFeed     = lipgloss.NewStyle().Foreground(lipgloss.Color("3")).Bold(true)
+	styleMuted       = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	styleAccent      = lipgloss.NewStyle().Foreground(lipgloss.Color("4"))
+	styleCyan        = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
+	styleGood        = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
+	styleWarn        = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
+	styleAlert       = lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Bold(true)
+	styleUpload      = lipgloss.NewStyle().Foreground(lipgloss.Color("5"))
+	styleSelectedRow = lipgloss.NewStyle().Background(lipgloss.Color("3")).Foreground(lipgloss.Color("0")).Bold(true)
+	styleHeaderCol   = lipgloss.NewStyle().Foreground(lipgloss.Color("7")).Bold(true)
+)
+
 // Config carries initial parameters for dashboard initialization.
 type Config struct {
+	Version          string
 	WANIface         string
 	WANIP            string
+	XDPStatus        string
+	DNSActive        bool
+	DNSRules         int
+	DNSUpstreams     string
 	HotspotActive    bool
+	HotspotHealthy   bool
 	SSID             string
+	APMAC            string
+	APChannel        int
+	APBand           string
+	APGateway        string
 	VPNActive        bool
 	VPNIface         string
 	StatsProvider    engine.StatsProvider
@@ -29,6 +62,7 @@ type Config struct {
 	ProcessEventChan <-chan engine.ProcessEvent
 	SnapshotChan     <-chan telemetry.Snapshot
 	IsRemoteClient   bool
+	ActionFunc       func(cmd string, args ...string) (string, error)
 	ShutdownFunc     func()
 }
 
@@ -49,6 +83,8 @@ type Model struct {
 
 	prevHelloCount  uint64
 	totalHelloCount uint64
+	helloRate       int
+	totalDropCount  uint64
 
 	totalDNSCount uint64
 	dnsRate       int
@@ -82,10 +118,24 @@ type Model struct {
 
 	// Interactivity & Focus
 	focusPane        int // 0 = STATIONS, 1 = LIVE FEED
+	feedFilterMode   int // 0 = ALL, 1 = DNS, 2 = SOCK, 3 = BLOCKED
+	feedPaused       bool
+	searchActive     bool
+	searchQuery      string
+	statusMsg        string
+	overlay          overlayMode
+	menuCursor       int
+	menuAnimFrame    int
+	optTab           int
+	optCursor        int
+	helpScroll       int
+	useBlockGraph    bool
+	portBlocked      map[uint16]bool
+	maxLogs          int
 	selectedIdx      int
 	selectedLogIdx   int
 	logViewportStart int
-	netModeIdx       int // 0 = WAN (wlp2s0), 1 = LAN Hotspot (ap0)
+	netModeIdx       int // 0 = WAN, 1 = LAN Hotspot (ap0)
 
 	clients        []hotspot.ConnectedClient
 	filterClientIP string
@@ -164,6 +214,8 @@ func NewModel(cfg Config) Model {
 		cfg:          cfg,
 		collector:    col,
 		startTime:    time.Now(),
+		maxLogs:      500,
+		portBlocked:  map[uint16]bool{8080: true},
 		clampHistory: make([]int, histLen),
 		dnsHistory:   make([]int, histLen),
 		rxHistory:    make([]int, histLen),
@@ -194,7 +246,155 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
 	switch msg := msg.(type) {
+	case menuAnimMsg:
+		if m.overlay != overlayNone {
+			m.menuAnimFrame++
+			cmds = append(cmds, menuAnimCmd())
+		}
+
 	case tea.KeyMsg:
+		// 1. Overlay keyboard routing (Main Menu -> Options -> Help)
+		if m.overlay != overlayNone {
+			switch m.overlay {
+			case overlayMainMenu:
+				switch msg.String() {
+				case "esc":
+					m.overlay = overlayNone
+				case "up", "k":
+					m.menuCursor = (m.menuCursor + 2) % 3
+				case "down", "j":
+					m.menuCursor = (m.menuCursor + 1) % 3
+				case "enter", " ":
+					switch m.menuCursor {
+					case 0:
+						m.overlay = overlayOptions
+					case 1:
+						m.overlay = overlayHelp
+						m.helpScroll = 0
+					case 2:
+						m.quitting = true
+						if m.cfg.ShutdownFunc != nil {
+							m.cfg.ShutdownFunc()
+						}
+						return m, tea.Quit
+					}
+				case "q", "ctrl+c":
+					m.quitting = true
+					if m.cfg.ShutdownFunc != nil {
+						m.cfg.ShutdownFunc()
+					}
+					return m, tea.Quit
+				}
+				return m, nil
+
+			case overlayOptions:
+				items := m.optionsForTab(m.optTab)
+				switch msg.String() {
+				case "esc":
+					m.overlay = overlayMainMenu
+				case "tab":
+					m.optTab = (m.optTab + 1) % 4
+					m.optCursor = 0
+				case "shift+tab":
+					m.optTab = (m.optTab + 3) % 4
+					m.optCursor = 0
+				case "1":
+					m.optTab, m.optCursor = 0, 0
+				case "2":
+					m.optTab, m.optCursor = 1, 0
+				case "3":
+					m.optTab, m.optCursor = 2, 0
+				case "4":
+					m.optTab, m.optCursor = 3, 0
+				case "up", "k":
+					if len(items) > 0 {
+						m.optCursor = (m.optCursor + len(items) - 1) % len(items)
+					}
+				case "down", "j":
+					if len(items) > 0 {
+						m.optCursor = (m.optCursor + 1) % len(items)
+					}
+				case "left", "right", "h", "l", "enter", " ":
+					if len(items) > 0 && m.optCursor < len(items) {
+						switch items[m.optCursor].key {
+						case "graph_symbol":
+							m.useBlockGraph = !m.useBlockGraph
+						case "feed_buffer":
+							switch m.maxLogs {
+							case 200:
+								m.maxLogs = 500
+							case 500:
+								m.maxLogs = 1000
+							default:
+								m.maxLogs = 200
+							}
+						case "auto_scroll":
+							m.feedPaused = !m.feedPaused
+						case "feed_mode":
+							m.feedFilterMode = (m.feedFilterMode + 1) % 4
+						case "port_8080":
+							m.toggleXDPPort(8080)
+						case "port_445":
+							m.toggleXDPPort(445)
+						}
+					}
+				case "q", "ctrl+c":
+					m.overlay = overlayNone
+				}
+				return m, nil
+
+			case overlayHelp:
+				switch msg.String() {
+				case "esc", "q", "?":
+					m.overlay = overlayNone
+				case "up", "k":
+					if m.helpScroll > 0 {
+						m.helpScroll--
+					}
+				case "down", "j":
+					if m.helpScroll < len(helpEntries)-1 {
+						m.helpScroll++
+					}
+				case "pgup":
+					m.helpScroll = max(0, m.helpScroll-6)
+				case "pgdown":
+					m.helpScroll = min(len(helpEntries)-1, m.helpScroll+6)
+				case "ctrl+c":
+					m.quitting = true
+					if m.cfg.ShutdownFunc != nil {
+						m.cfg.ShutdownFunc()
+					}
+					return m, tea.Quit
+				}
+				return m, nil
+			}
+		}
+
+		if m.searchActive {
+			switch msg.Type {
+			case tea.KeyEsc:
+				m.searchActive = false
+				m.searchQuery = ""
+				m.selectedLogIdx = 0
+				m.logViewportStart = 0
+			case tea.KeyEnter:
+				m.searchActive = false
+				m.selectedLogIdx = 0
+				m.logViewportStart = 0
+			case tea.KeyBackspace:
+				if len(m.searchQuery) > 0 {
+					m.searchQuery = m.searchQuery[:len(m.searchQuery)-1]
+					m.selectedLogIdx = 0
+					m.logViewportStart = 0
+				}
+			case tea.KeyRunes:
+				m.searchQuery += string(msg.Runes)
+				m.selectedLogIdx = 0
+				m.logViewportStart = 0
+			}
+			return m, nil
+		}
+
 		switch msg.String() {
 		case "q", "ctrl+c":
 			m.quitting = true
@@ -212,8 +412,77 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.logs = []string{fmt.Sprintf("[%s] Activity buffer cleared.", time.Now().Format("15:04:05"))}
 			m.selectedLogIdx = 0
 			m.logViewportStart = 0
+		case "?", "f1":
+			m.overlay = overlayHelp
+			m.helpScroll = 0
+			return m, menuAnimCmd()
+		case "o", "f2":
+			m.overlay = overlayOptions
+			return m, menuAnimCmd()
+		case " ":
+			m.feedPaused = !m.feedPaused
+			if m.feedPaused {
+				m.statusMsg = "Feed paused (Space to resume)"
+			} else {
+				m.statusMsg = "Feed resumed"
+			}
+		case "/":
+			m.searchActive = true
+			m.focusPane = 1
+		case "1":
+			m.feedFilterMode = 0
+			m.selectedLogIdx = 0
+			m.logViewportStart = 0
+		case "2":
+			m.feedFilterMode = 1
+			m.selectedLogIdx = 0
+			m.logViewportStart = 0
+		case "3":
+			m.feedFilterMode = 2
+			m.selectedLogIdx = 0
+			m.logViewportStart = 0
+		case "4":
+			m.feedFilterMode = 3
+			m.selectedLogIdx = 0
+			m.logViewportStart = 0
+		case "K":
+			if m.focusPane == 0 && m.cfg.ActionFunc != nil && len(m.clients) > 0 && m.selectedIdx >= 0 && m.selectedIdx < len(m.clients) {
+				target := m.clients[m.selectedIdx]
+				if out, err := m.cfg.ActionFunc("kick", target.MAC); err != nil {
+					m.statusMsg = "Kick failed: " + err.Error()
+				} else {
+					m.statusMsg = out
+				}
+			}
+		case "X":
+			if m.focusPane == 0 && m.cfg.ActionFunc != nil && len(m.clients) > 0 && m.selectedIdx >= 0 && m.selectedIdx < len(m.clients) {
+				target := m.clients[m.selectedIdx]
+				action := "block_client"
+				if target.Blocked {
+					action = "unblock_client"
+				}
+				if out, err := m.cfg.ActionFunc(action, target.MAC); err != nil {
+					m.statusMsg = "Client filter failed: " + err.Error()
+				} else {
+					m.statusMsg = out
+					m.clients[m.selectedIdx].Blocked = !target.Blocked
+				}
+			}
+		case "B":
+			if m.focusPane == 1 && m.cfg.ActionFunc != nil {
+				filtered := m.filteredLogs()
+				if len(filtered) > 0 && m.selectedLogIdx >= 0 && m.selectedLogIdx < len(filtered) {
+					if dom := extractDomainFromLog(filtered[m.selectedLogIdx]); dom != "" {
+						if out, err := m.cfg.ActionFunc("dns_block", dom); err != nil {
+							m.statusMsg = "Block domain failed: " + err.Error()
+						} else {
+							m.statusMsg = out
+						}
+					}
+				}
+			}
 		case "r":
-			if m.cfg.HotspotActive {
+			if m.cfg.HotspotActive && !m.cfg.IsRemoteClient {
 				clients, _ := hotspot.GetConnectedClients()
 				m.clients = clients
 			}
@@ -268,9 +537,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		case "esc":
-			m.filterClientIP = ""
-			m.selectedLogIdx = 0
-			m.logViewportStart = 0
+			if m.searchActive || m.searchQuery != "" || m.filterClientIP != "" || m.feedFilterMode != 0 || m.statusMsg != "" {
+				m.searchActive = false
+				m.searchQuery = ""
+				m.statusMsg = ""
+				m.filterClientIP = ""
+				m.feedFilterMode = 0
+				m.selectedLogIdx = 0
+				m.logViewportStart = 0
+			} else {
+				m.overlay = overlayMainMenu
+				m.menuCursor = 0
+				return m, menuAnimCmd()
+			}
 		}
 
 	case tea.WindowSizeMsg:
@@ -326,16 +605,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case processMsg:
 		ev := engine.ProcessEvent(msg)
-		srcIP := "127.0.0.1"
-		if m.cfg.WANIP != "" {
-			srcIP = m.cfg.WANIP
-		}
-		logLine := fmt.Sprintf("[%s] SOCK %-15s -> %s:%d [%s] (PID: %d)",
+		logLine := fmt.Sprintf("[%s] SOCK %-14s -> %s:%d (PID %d)",
 			time.Now().Format("15:04:05"),
-			srcIP,
+			runewidth.Truncate(ev.Comm, 14, "…"),
 			ev.DestIP.String(),
 			ev.DestPort,
-			ev.Comm,
 			ev.PID,
 		)
 		m.addLog(logLine)
@@ -349,9 +623,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) addLog(entry string) {
-	wasAtEnd := (m.selectedLogIdx >= len(m.logs)-1) || (m.selectedLogIdx == 0 && len(m.logs) == 0)
+	wasAtEnd := !m.feedPaused && ((m.selectedLogIdx >= len(m.logs)-1) || (m.selectedLogIdx == 0 && len(m.logs) == 0))
 	m.logs = append(m.logs, entry)
-	maxLogs := 100
+	maxLogs := m.maxLogs
+	if maxLogs <= 0 {
+		maxLogs = 500
+	}
 	if len(m.logs) > maxLogs {
 		m.logs = m.logs[len(m.logs)-maxLogs:]
 		if m.selectedLogIdx > 0 {
@@ -363,6 +640,92 @@ func (m *Model) addLog(entry string) {
 	}
 }
 
+func matchesClientIP(logLine, ip string) bool {
+	if ip == "" {
+		return true
+	}
+	return strings.Contains(logLine, " "+ip+":") || strings.Contains(logLine, " "+ip+" ")
+}
+
+func extractDomainFromLog(logLine string) string {
+	idx := strings.Index(logLine, "] DNS ")
+	if idx == -1 {
+		return ""
+	}
+	arrow := strings.Index(logLine[idx:], "-> ")
+	if arrow == -1 {
+		return ""
+	}
+	rest := strings.TrimSpace(logLine[idx+arrow+3:])
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return ""
+	}
+	dom := strings.TrimSuffix(fields[0], ".")
+	if dom == "" || dom == "malformed" {
+		return ""
+	}
+	return dom
+}
+
+func (m Model) filteredLogs() []string {
+	var out []string
+	q := strings.ToLower(strings.TrimSpace(m.searchQuery))
+	for _, l := range m.logs {
+		switch m.feedFilterMode {
+		case 1:
+			if !strings.Contains(l, "] DNS ") {
+				continue
+			}
+		case 2:
+			if !strings.Contains(l, "] SOCK ") {
+				continue
+			}
+		case 3:
+			if !strings.Contains(l, "(blocked)") {
+				continue
+			}
+		}
+		if m.filterClientIP != "" && !matchesClientIP(l, m.filterClientIP) {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(l), q) {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+func colorizeLogLine(raw string) string {
+	// Colorize structured DNS / SOCK log lines with ANSI 16-color terminal palette
+	if strings.HasPrefix(raw, "[") {
+		if closeIdx := strings.Index(raw, "] "); closeIdx > 0 {
+			ts := styleMuted.Render(raw[:closeIdx+1])
+			rest := raw[closeIdx+2:]
+			if strings.HasPrefix(rest, "DNS ") {
+				body := rest[4:]
+				badge := styleCyan.Bold(true).Render("DNS ")
+				if strings.Contains(body, "(blocked)") {
+					body = strings.Replace(body, "(blocked)", styleAlert.Render("(blocked)"), 1)
+				} else if strings.Contains(body, "(cache)") {
+					body = strings.Replace(body, "(cache)", styleGood.Render("(cache)"), 1)
+				}
+				body = strings.Replace(body, "[OK]", styleGood.Render("[OK]"), 1)
+				body = strings.Replace(body, "[FAIL]", styleAlert.Render("[FAIL]"), 1)
+				return ts + " " + badge + body
+			}
+			if strings.HasPrefix(rest, "SOCK ") {
+				body := rest[5:]
+				badge := styleUpload.Bold(true).Render("SOCK")
+				return ts + " " + badge + " " + body
+			}
+			return ts + " " + styleMuted.Render(rest)
+		}
+	}
+	return raw
+}
+
 func (m *Model) applySnapshot(snap telemetry.Snapshot) {
 	m.totalClampCount = snap.ClampedPackets
 	m.clampRate = snap.ClampRate
@@ -372,6 +735,8 @@ func (m *Model) applySnapshot(snap telemetry.Snapshot) {
 	}
 
 	m.totalHelloCount = snap.ClientHellos
+	m.helloRate = snap.ClientHelloRate
+	m.totalDropCount = snap.DroppedPackets
 
 	m.totalRx = snap.WAN.RxBytes
 	m.totalTx = snap.WAN.TxBytes
@@ -581,33 +946,40 @@ func renderSparkline(values []int, width int) string {
 	return sb.String()
 }
 
-// renderBtopBox renders a box panel in btop style seamlessly integrated into borders.
+// renderBtopBox renders a box panel in btop style with default muted border.
 func renderBtopBox(width, height int, tabs []string, centerTitle string, rightTitle string, contentLines []string) string {
+	return renderStyledBtopBox(width, height, styleBorder, styleTab, tabs, centerTitle, rightTitle, "", "", contentLines)
+}
+
+// renderStyledBtopBox renders an authentic btop-style rounded box with notch tabs and optional bottom bar.
+func renderStyledBtopBox(width, height int, borderStyle, tabStyle lipgloss.Style, tabs []string, centerTitle, rightTitle, bottomLeft, bottomRight string, contentLines []string) string {
 	if width < 12 || height < 3 {
 		return ""
 	}
 
 	var sb strings.Builder
 
-	// 1. Top border with clean embedded tags (NO downward vertical stems)
-	// Format: ┌──[ tab1 ]──[ tab2 ]──────────────── center ──────────────── right ──┐
+	// 1. Top border: ╭─tab1┐┌tab2┐─────────┐center┌─────────┐right┌─╮
 	var header strings.Builder
-	header.WriteString("┌")
-	for _, t := range tabs {
-		header.WriteString("──[ " + t + " ]")
+	header.WriteString(borderStyle.Render("╭─"))
+	for i, t := range tabs {
+		if i > 0 {
+			header.WriteString(borderStyle.Render("┐┌"))
+		}
+		header.WriteString(tabStyle.Render(t))
 	}
-	if len(tabs) == 0 {
-		header.WriteString("──")
+	if len(tabs) > 0 {
+		header.WriteString(borderStyle.Render("┐"))
+	} else {
+		header.WriteString(borderStyle.Render("─"))
 	}
 
 	headStr := header.String()
-	headW := runewidth.StringWidth(headStr)
+	headW := lipgloss.Width(headStr)
 
 	if headW >= width-4 {
-		headStr = runewidth.Truncate(headStr, width-4, "")
-		sb.WriteString(headStr + "──┐\n")
+		sb.WriteString(borderStyle.Render("╭"+strings.Repeat("─", width-2)+"╮") + "\n")
 	} else {
-		// Adaptively fit rightTitle based on available width
 		candidates := []string{rightTitle}
 		if strings.Contains(rightTitle, "sync auto zero ") {
 			candidates = append(candidates, strings.Replace(rightTitle, "sync auto zero ", "", 1))
@@ -617,23 +989,23 @@ func renderBtopBox(width, height int, tabs []string, centerTitle string, rightTi
 		var rightW int
 		for _, cand := range candidates {
 			if cand != "" {
-				rightDec = " " + cand + " ──"
+				rightDec = borderStyle.Render("┌") + styleMuted.Render(cand) + borderStyle.Render("─")
 			} else {
-				rightDec = "──"
+				rightDec = borderStyle.Render("─")
 			}
 			rightW = lipgloss.Width(rightDec)
-			if headW+rightW < width-4 {
+			if headW+rightW < width-3 {
 				break
 			}
 		}
-		if headW+rightW >= width-4 {
-			rightDec = "──"
-			rightW = 2
+		if headW+rightW >= width-3 {
+			rightDec = borderStyle.Render("─")
+			rightW = 1
 		}
 
 		var centerDec string
 		if centerTitle != "" {
-			centerDec = " " + centerTitle + " "
+			centerDec = borderStyle.Render("┐") + tabStyle.Render(centerTitle) + borderStyle.Render("┌")
 		}
 		centerW := lipgloss.Width(centerDec)
 
@@ -649,14 +1021,14 @@ func renderBtopBox(width, height int, tabs []string, centerTitle string, rightTi
 		leftFill := rem / 2
 		rightFill := rem - leftFill
 		sb.WriteString(headStr)
-		sb.WriteString(strings.Repeat("─", leftFill))
+		sb.WriteString(borderStyle.Render(strings.Repeat("─", leftFill)))
 		sb.WriteString(centerDec)
-		sb.WriteString(strings.Repeat("─", rightFill))
+		sb.WriteString(borderStyle.Render(strings.Repeat("─", rightFill)))
 		sb.WriteString(rightDec)
-		sb.WriteString("┐\n")
+		sb.WriteString(borderStyle.Render("╮") + "\n")
 	}
 
-	// 2. Middle content lines
+	// 2. Middle content lines (ANSI-aware truncation guarantees zero line wrapping)
 	innerWidth := width - 4
 	innerRows := height - 2
 	for r := 0; r < innerRows; r++ {
@@ -666,30 +1038,80 @@ func renderBtopBox(width, height int, tabs []string, centerTitle string, rightTi
 		}
 		lineW := lipgloss.Width(line)
 		if lineW > innerWidth {
-			line = runewidth.Truncate(line, innerWidth, "…")
+			line = ansi.Truncate(line, innerWidth, "…")
 			lineW = lipgloss.Width(line)
 		}
 		pad := innerWidth - lineW
 		if pad < 0 {
 			pad = 0
 		}
-		sb.WriteString("│ " + line + strings.Repeat(" ", pad) + " │\n")
+		sb.WriteString(borderStyle.Render("│") + " " + line + strings.Repeat(" ", pad) + " " + borderStyle.Render("│") + "\n")
 	}
 
-	// 3. Bottom border
-	botFill := width - 2
-	sb.WriteString("└" + strings.Repeat("─", botFill) + "┘")
+	// 3. Bottom border: ╰─hints─────────────────────────9/522─╯
+	botInner := width - 2
+	if bottomLeft == "" && bottomRight == "" {
+		sb.WriteString(borderStyle.Render("╰" + strings.Repeat("─", botInner) + "╯"))
+	} else {
+		bl := ""
+		if bottomLeft != "" {
+			bl = borderStyle.Render("─") + styleMuted.Render(bottomLeft) + borderStyle.Render("└")
+		}
+		br := ""
+		if bottomRight != "" {
+			br = borderStyle.Render("┘") + tabStyle.Render(bottomRight) + borderStyle.Render("─")
+		}
+		usedW := lipgloss.Width(bl) + lipgloss.Width(br)
+		if usedW >= botInner {
+			bl = ""
+			usedW = lipgloss.Width(br)
+		}
+		fill := botInner - usedW
+		if fill < 0 {
+			fill = 0
+		}
+		sb.WriteString(borderStyle.Render("╰") + bl + borderStyle.Render(strings.Repeat("─", fill)) + br + borderStyle.Render("╯"))
+	}
 
 	return sb.String()
 }
 
-func makeLegendRow(innerW int, left, right string) string {
+func makeLegendRow(innerW int, borderStyle lipgloss.Style, left, right string) string {
 	contentW := lipgloss.Width(left) + lipgloss.Width(right)
 	pad := innerW - contentW
 	if pad < 1 {
 		pad = 1
 	}
-	return "│ " + left + strings.Repeat(" ", pad) + right + " │"
+	return borderStyle.Render("│") + " " + left + strings.Repeat(" ", pad) + right + " " + borderStyle.Render("│")
+}
+
+func makeHairlineDivider(width int, borderStyle, labelStyle lipgloss.Style, leftLabel, rightLabel string) string {
+	l := borderStyle.Render("─") + labelStyle.Render(leftLabel)
+	r := labelStyle.Render(rightLabel) + borderStyle.Render("─")
+	rem := width - lipgloss.Width(l) - lipgloss.Width(r)
+	if rem < 1 {
+		rem = 1
+	}
+	return l + borderStyle.Render(strings.Repeat("─", rem)) + r
+}
+
+func makeBrailleMeter(val, maxVal, width int, fillStyle lipgloss.Style) string {
+	if width <= 0 {
+		return ""
+	}
+	ratio := 0.0
+	if maxVal > 0 {
+		ratio = float64(val) / float64(maxVal)
+	}
+	if ratio > 1.0 {
+		ratio = 1.0
+	}
+	if ratio < 0.0 {
+		ratio = 0.0
+	}
+	filled := int(ratio * float64(width))
+	empty := width - filled
+	return fillStyle.Render(strings.Repeat("⣿", filled)) + styleMuted.Render(strings.Repeat("⣿", empty))
 }
 
 var brailleMap = [4][2]int{
@@ -796,30 +1218,99 @@ func renderBidirectionalBraille(width, height int, topData, botData []int, maxTo
 	return lines
 }
 
-// renderEbpfBox renders the eBPF & DPI Scrambler panel with high-resolution Braille waveforms and kernel telemetry.
-func renderEbpfBox(width, height int, currTime string, uptime time.Duration, wanIface string,
+// renderBidirectionalBlocks generates solid vertical block waveforms when Graph symbol is set to "blocks".
+func renderBidirectionalBlocks(width, height int, topData, botData []int, maxTop, maxBot int) []string {
+	if maxTop <= 0 {
+		maxTop = 10
+	}
+	if maxBot <= 0 {
+		maxBot = 10
+	}
+	if width <= 0 || height <= 2 {
+		return make([]string, height)
+	}
+
+	mid := height / 2
+	topRows := mid
+	botRows := height - 1 - mid
+	topLevels := make([]int, width)
+	botLevels := make([]int, width)
+
+	for i := 0; i < width; i++ {
+		dataIdx := len(topData) - width + i
+		vt, vb := 0, 0
+		if dataIdx >= 0 && dataIdx < len(topData) {
+			vt = topData[dataIdx]
+		}
+		if dataIdx >= 0 && dataIdx < len(botData) {
+			vb = botData[dataIdx]
+		}
+		topLevels[i] = int(float64(vt) / float64(maxTop) * float64(topRows))
+		if topLevels[i] > topRows {
+			topLevels[i] = topRows
+		}
+		botLevels[i] = int(float64(vb) / float64(maxBot) * float64(botRows))
+		if botLevels[i] > botRows {
+			botLevels[i] = botRows
+		}
+	}
+
+	lines := make([]string, height)
+	for r := 0; r < height; r++ {
+		var sb strings.Builder
+		switch {
+		case r < mid:
+			threshold := mid - r
+			for c := 0; c < width; c++ {
+				if topLevels[c] >= threshold {
+					sb.WriteRune('█')
+				} else {
+					sb.WriteRune(' ')
+				}
+			}
+		case r == mid:
+			sb.WriteString(strings.Repeat("┄", width))
+		default:
+			threshold := r - mid
+			for c := 0; c < width; c++ {
+				if botLevels[c] >= threshold {
+					sb.WriteRune('█')
+				} else {
+					sb.WriteRune(' ')
+				}
+			}
+		}
+		lines[r] = sb.String()
+	}
+	return lines
+}
+
+// renderEbpfBox renders Box 1 in authentic btop ¹cpu layout: left bidirectional Braille graph with center divider + right framed Kernel Engine sub-box.
+func renderEbpfBox(width, height int, currTime string, uptime time.Duration, cfg Config, useBlocks bool,
 	clampRate, peakClampRate int, totalClamp uint64, clampHistory []int,
 	dnsRate, peakDNSRate int, totalDNS uint64, avgDNSLatency time.Duration, dnsHistory []int,
-	totalHello uint64) string {
+	helloRate int, totalHello uint64, totalDrops uint64) string {
 
 	innerW := width - 4
 	innerH := height - 2
-	if innerW < 40 || innerH < 4 {
-		return renderBtopBox(width, height, []string{"¹ebpf-tcx", "dpi-scrambler"}, currTime, "", nil)
+	if innerW < 44 || innerH < 5 {
+		return renderStyledBtopBox(width, height, styleBorderEbpf, styleTab, []string{"¹ebpf", "tcx"}, currTime, "", "", "", nil)
 	}
 
-	// 1. Horizontal split: 50% for Braille Waveform, 50% for Kernel Telemetry Matrix
-	graphSectionW := int(float64(innerW) * 0.50)
-	matrixW := innerW - graphSectionW - 3
-	if matrixW < 36 {
-		matrixW = 36
-		graphSectionW = innerW - matrixW - 3
+	// 1. Widescreen btop ¹cpu split: wide left Braille graph + right framed Kernel Engine sub-box
+	matrixW := 50
+	if innerW < 100 {
+		matrixW = int(float64(innerW) * 0.48)
 	}
-
-	scaleW := 4
-	graphW := graphSectionW - scaleW - 1
-	if graphW < 4 {
-		graphW = 4
+	if matrixW < 40 {
+		matrixW = 40
+	}
+	if matrixW > innerW-16 {
+		matrixW = innerW - 16
+	}
+	graphSectionW := innerW - matrixW - 2
+	if graphSectionW < 10 {
+		graphSectionW = 10
 	}
 
 	maxClamp := peakClampRate
@@ -831,124 +1322,178 @@ func renderEbpfBox(width, height int, currTime string, uptime time.Duration, wan
 		maxDNS = 10
 	}
 
-	brailleLines := renderBidirectionalBraille(graphW, innerH, clampHistory, dnsHistory, maxClamp, maxDNS)
-
-	// 2. Format Kernel Telemetry Matrix (Right side) - High-tech, Clean, No Ugly Dots
-	clampMeter := makeSolidMeter(clampRate, 30, 8)
-	dnsMeter := makeSolidMeter(dnsRate, 30, 8)
-	helloMeter := makeSolidMeter(int(totalHello%30), 30, 8)
-
-	matrixLines := []string{
-		fmt.Sprintf("TCX Ingress   Hook [%s] -> ACTIVE (RFC 1624)", wanIface),
-		fmt.Sprintf("TCX Egress    Hook [%s] -> ACTIVE (DPI Guard)", wanIface),
-		fmt.Sprintf("SYN Clamping  %s %3d/s · Total: %4d pkts", clampMeter, clampRate, totalClamp),
-		fmt.Sprintf("DoH Resolver  %s %3d/s · Total: %4d reqs", dnsMeter, dnsRate, totalDNS),
-		fmt.Sprintf("TLS Scramble  %s %3d/s · Total: %4d pkts", helloMeter, 0, totalHello),
-		fmt.Sprintf("DoH Latency   %-6v (Cloudflare Wire-Format)", avgDNSLatency.Round(time.Millisecond)),
-		"Upstream DNS  1.1.1.1:443 (DoH RFC 8484)",
-		"Wi-Fi Shield  XDP Native Protection ENABLED",
+	graphH := innerH - 1 // leave bottom line for "up Xh Ym" like btop
+	if graphH < 3 {
+		graphH = 3
+	}
+	var brailleLines []string
+	if useBlocks {
+		brailleLines = renderBidirectionalBlocks(graphSectionW, graphH, clampHistory, dnsHistory, maxClamp, maxDNS)
+	} else {
+		brailleLines = renderBidirectionalBraille(graphSectionW, graphH, clampHistory, dnsHistory, maxClamp, maxDNS)
 	}
 
-	matrixLen := len(matrixLines)
-	matrixPadTop := (innerH - matrixLen) / 2
-	if matrixPadTop < 0 {
-		matrixPadTop = 0
+	// 2. Build Framed Inner Sub-Box (just like btop's CPU model sub-box)
+	xdpStatus := cfg.XDPStatus
+	if xdpStatus == "" {
+		xdpStatus = "DISABLED"
+	}
+	dnsStatus := "ACTIVE"
+	if !cfg.DNSActive && cfg.SnapshotChan == nil && cfg.DNSUpstreams != "" {
+		dnsStatus = "INACTIVE"
+	}
+	wanIface := cfg.WANIface
+	if wanIface == "" {
+		wanIface = "none"
+	}
+	upstreamStr := cfg.DNSUpstreams
+	if upstreamStr == "" {
+		upstreamStr = "DoH/DoT default"
 	}
 
-	maxLineW := 0
-	for _, l := range matrixLines {
-		if w := runewidth.StringWidth(l); w > maxLineW {
-			maxLineW = w
-		}
+	subInnerW := matrixW - 4
+	barW := 10
+	if subInnerW < 44 {
+		barW = 6
 	}
-	matrixPadLeft := (matrixW - maxLineW) / 2
-	if matrixPadLeft < 0 {
-		matrixPadLeft = 0
+	clampBar := makeBrailleMeter(clampRate, max(maxClamp, 10), barW, styleGood)
+	dnsBar := makeBrailleMeter(dnsRate, max(maxDNS, 10), barW, styleCyan)
+	helloBar := makeBrailleMeter(helloRate, 20, barW, styleUpload)
+
+	clampSpark := styleGood.Render(renderSparkline(clampHistory, 8))
+	dnsSpark := styleCyan.Render(renderSparkline(dnsHistory, 8))
+
+	xdpBadge := styleMuted.Render(xdpStatus)
+	if xdpStatus == "DRIVER" || xdpStatus == "GENERIC" {
+		xdpBadge = styleGood.Bold(true).Render(xdpStatus)
 	}
+	dnsBadge := styleGood.Bold(true).Render(dnsStatus)
+	if dnsStatus != "ACTIVE" {
+		dnsBadge = styleAlert.Render(dnsStatus)
+	}
+
+	subBody := []string{
+		fmt.Sprintf("%s %s %s %s", styleHeaderCol.Render("MSS "), clampBar, styleGood.Render(fmt.Sprintf("%3d/s", clampRate)), styleMuted.Render(fmt.Sprintf("(%d) ", totalClamp))+clampSpark),
+		fmt.Sprintf("%s %s %s %s", styleHeaderCol.Render("DNS "), dnsBar, styleCyan.Render(fmt.Sprintf("%3d/s", dnsRate)), styleMuted.Render(fmt.Sprintf("(%d) ", totalDNS))+dnsSpark),
+		fmt.Sprintf("%s %s %s %s", styleHeaderCol.Render("TLS "), helloBar, styleUpload.Render(fmt.Sprintf("%3d/s", helloRate)), styleMuted.Render(fmt.Sprintf("ClientHello: %d", totalHello))),
+		fmt.Sprintf("%s %s  %s %s", styleHeaderCol.Render("XDP "), xdpBadge, styleMuted.Render("Drops:"), styleWarn.Render(fmt.Sprintf("%d pkts", totalDrops))),
+		fmt.Sprintf("%s %s  %s %s  %s %s", styleHeaderCol.Render("DoH "), dnsBadge, styleMuted.Render("Avg:"), styleCyan.Render(avgDNSLatency.Round(time.Millisecond).String()), styleMuted.Render("Rules:"), styleGood.Render(fmt.Sprintf("%d", cfg.DNSRules))),
+		fmt.Sprintf("%s %s", styleMuted.Render("Up  "), styleMuted.Render(runewidth.Truncate(upstreamStr, max(8, subInnerW-5), "…"))),
+	}
+
+	subBoxH := len(subBody) + 2
+	if subBoxH > innerH {
+		subBoxH = innerH
+	}
+	subTitleLeft := fmt.Sprintf("Kernel Engine · %s", wanIface)
+	subTitleRight := "RFC 1624"
+	subBoxStr := renderStyledBtopBox(matrixW, subBoxH, styleBorder, styleTab, []string{subTitleLeft}, "", subTitleRight, "", "", subBody)
+	subLines := strings.Split(subBoxStr, "\n")
+
+	subPadTop := (innerH - len(subLines)) / 2
+	if subPadTop < 0 {
+		subPadTop = 0
+	}
+
+	// Build centered divider label on mid row of Braille graph like "total─▲▼─gpu-totals"
+	mid := graphH / 2
+	midLabel := styleMuted.Render("clamp") + styleGood.Render("▲") + styleCyan.Render("▼") + styleMuted.Render("dns")
+	midLabelW := lipgloss.Width(midLabel)
+	midRem := graphSectionW - midLabelW
+	midLeft := midRem / 2
+	if midLeft < 0 {
+		midLeft = 0
+	}
+	midRight := midRem - midLeft
+	if midRight < 0 {
+		midRight = 0
+	}
+	midDivider := styleBorderEbpf.Render(strings.Repeat("─", midLeft)) + midLabel + styleBorderEbpf.Render(strings.Repeat("─", midRight))
 
 	var contentLines []string
 	for r := 0; r < innerH; r++ {
-		// Left side: Scale + Braille Waveform
-		scaleStr := "    "
-		if r == 0 {
-			scaleStr = fmt.Sprintf("%-4s", fmt.Sprintf("%dp", maxClamp))
-		} else if r == innerH-1 {
-			scaleStr = fmt.Sprintf("%-4s", fmt.Sprintf("%dr", maxDNS))
+		var leftSide string
+		if r < graphH {
+			if r == mid {
+				leftSide = midDivider
+			} else if r < mid {
+				leftSide = styleGood.Render(brailleLines[r])
+			} else {
+				leftSide = styleCyan.Render(brailleLines[r])
+			}
+		} else {
+			upStr := fmt.Sprintf("up %s  ·  %s", uptime.Round(time.Second), wanIface)
+			leftSide = styleMuted.Render(upStr)
 		}
-		gStr := brailleLines[r]
-		leftSide := fmt.Sprintf("%s %s", scaleStr, gStr)
-		leftSide = runewidth.Truncate(leftSide, graphSectionW, "")
-		padL := graphSectionW - lipgloss.Width(leftSide)
-		if padL > 0 {
+		if padL := graphSectionW - lipgloss.Width(leftSide); padL > 0 {
 			leftSide += strings.Repeat(" ", padL)
 		}
 
-		// Right side: Centered Kernel Matrix line
-		mStr := ""
-		lineIdx := r - matrixPadTop
-		if lineIdx >= 0 && lineIdx < matrixLen {
-			mStr = strings.Repeat(" ", matrixPadLeft) + matrixLines[lineIdx]
+		rightSide := ""
+		sIdx := r - subPadTop
+		if sIdx >= 0 && sIdx < len(subLines) {
+			rightSide = subLines[sIdx]
 		}
-		mStr = runewidth.Truncate(mStr, matrixW, "…")
-		padR := matrixW - lipgloss.Width(mStr)
-		if padR > 0 {
-			mStr += strings.Repeat(" ", padR)
+		if padR := matrixW - lipgloss.Width(rightSide); padR > 0 {
+			rightSide += strings.Repeat(" ", padR)
 		}
 
-		contentLines = append(contentLines, leftSide+" │ "+mStr)
+		contentLines = append(contentLines, leftSide+"  "+rightSide)
 	}
 
-	topTabs := []string{"¹ebpf-tcx", "dpi-scrambler"}
-	topRight := fmt.Sprintf("WAN: %s │ Uptime: %s", wanIface, uptime.Round(time.Second))
-	return renderBtopBox(width, height, topTabs, currTime, topRight, contentLines)
+	topTabs := []string{"¹ebpf", "tcx", "tls"}
+	topRight := fmt.Sprintf("WAN %s", wanIface)
+	return renderStyledBtopBox(width, height, styleBorderEbpf, styleTab, topTabs, currTime, topRight, "", "", contentLines)
 }
 
-// renderBtopNetBox renders the network box with dual Braille waveforms and floating legend box matching btop layout.
-func renderBtopNetBox(width, height int, modeLabel, ifaceName, ipStr string, rxRate, txRate, rxPeak, txPeak, totalRx, totalTx uint64, rxHist, txHist []int) string {
+// renderBtopNetBox renders Box 3 in authentic btop ³net layout: full-height dual-color Braille/block graph + rounded floating download/upload legend sub-box.
+func renderBtopNetBox(width, height int, modeLabel, ifaceName, ipStr string, useBlocks bool, rxRate, txRate, rxPeak, txPeak, totalRx, totalTx uint64, rxHist, txHist []int) string {
 	innerW := width - 4
 	innerH := height - 2
-	if innerW < 44 || innerH < 4 {
-		tabs := []string{"³net", modeLabel + ": " + ipStr}
-		return renderBtopBox(width, height, tabs, "", ifaceName, nil)
+	tabs := []string{"³net", modeLabel + ": " + ipStr}
+	if innerW < 40 || innerH < 5 {
+		return renderStyledBtopBox(width, height, styleBorderNet, styleTabNet, tabs, "", ifaceName, "", "", nil)
 	}
 
-	// 1. Floating Legend Box Design (33 characters wide, matching btop layout)
-	legendW := 33
+	// 1. Rounded floating Legend Sub-Box (matching btop ³net)
+	legendW := 31
+	if innerW < 54 {
+		legendW = 27
+	}
 	innerLegendW := legendW - 4
-	topTitle := "download (" + modeLabel + ")"
-	botTitle := "upload (" + modeLabel + ")"
-	topFill := legendW - 2 - 1 - len(topTitle)
+	topTitle := "download"
+	botTitle := "upload"
+	topFill := legendW - 3 - len(topTitle)
 	if topFill < 1 {
 		topFill = 1
 	}
-	botFill := legendW - 2 - 1 - len(botTitle)
+	botFill := legendW - 3 - len(botTitle)
 	if botFill < 1 {
 		botFill = 1
 	}
 
-	topBorder := "┌─" + topTitle + strings.Repeat("─", topFill) + "┐"
-	botBorder := "└─" + botTitle + strings.Repeat("─", botFill) + "┘"
+	topBorder := styleBorderNet.Render("╭─") + styleCyan.Bold(true).Render(topTitle) + styleBorderNet.Render(strings.Repeat("─", topFill)+"╮")
+	botBorder := styleBorderNet.Render("╰─") + styleWarn.Bold(true).Render(botTitle) + styleBorderNet.Render(strings.Repeat("─", botFill)+"╯")
 
 	legend := []string{
 		topBorder,
-		makeLegendRow(innerLegendW, fmt.Sprintf("▼ %s", formatRate(rxRate)), fmt.Sprintf("(%s)", formatBits(rxRate))),
-		makeLegendRow(innerLegendW, "▼ Top:", fmt.Sprintf("(%s)", formatBits(rxPeak))),
-		makeLegendRow(innerLegendW, "▼ Total:", formatBytes(totalRx)),
-		"│" + strings.Repeat(" ", legendW-2) + "│",
-		makeLegendRow(innerLegendW, fmt.Sprintf("▲ %s", formatRate(txRate)), fmt.Sprintf("(%s)", formatBits(txRate))),
-		makeLegendRow(innerLegendW, "▲ Top:", fmt.Sprintf("(%s)", formatBits(txPeak))),
-		makeLegendRow(innerLegendW, "▲ Total:", formatBytes(totalTx)),
+		makeLegendRow(innerLegendW, styleBorderNet, styleCyan.Render("▼ "+formatRate(rxRate)), styleMuted.Render("("+formatBits(rxRate)+")")),
+		makeLegendRow(innerLegendW, styleBorderNet, styleMuted.Render("▼ Top:"), styleCyan.Render("("+formatBits(rxPeak)+")")),
+		makeLegendRow(innerLegendW, styleBorderNet, styleMuted.Render("▼ Total:"), styleHeaderCol.Render(formatBytes(totalRx))),
+		styleBorderNet.Render("│") + strings.Repeat(" ", legendW-2) + styleBorderNet.Render("│"),
+		makeLegendRow(innerLegendW, styleBorderNet, styleWarn.Render("▲ "+formatRate(txRate)), styleMuted.Render("("+formatBits(txRate)+")")),
+		makeLegendRow(innerLegendW, styleBorderNet, styleMuted.Render("▲ Top:"), styleWarn.Render("("+formatBits(txPeak)+")")),
+		makeLegendRow(innerLegendW, styleBorderNet, styleMuted.Render("▲ Total:"), styleHeaderCol.Render(formatBytes(totalTx))),
 		botBorder,
 	}
 
-	// 2. Remaining width for Waveform Graph (scaleW=4, space=1, graphW, space=1, legendW=33 -> scaleW+1+graphW+1+legendW = innerW)
-	scaleW := 4 // scale label e.g. "10K "
+	// 2. Remaining width for dual-color Braille Waveform
+	scaleW := 4
 	graphW := innerW - legendW - scaleW - 2
 	if graphW < 4 {
 		graphW = 4
 	}
 
-	// 3. Build graph rows with Braille Canvas
 	maxRx := int(rxPeak / 1024)
 	if maxRx <= 0 {
 		maxRx = 10
@@ -958,7 +1503,12 @@ func renderBtopNetBox(width, height int, modeLabel, ifaceName, ipStr string, rxR
 		maxTx = 10
 	}
 
-	brailleLines := renderBidirectionalBraille(graphW, innerH, rxHist, txHist, maxRx, maxTx)
+	var brailleLines []string
+	if useBlocks {
+		brailleLines = renderBidirectionalBlocks(graphW, innerH, rxHist, txHist, maxRx, maxTx)
+	} else {
+		brailleLines = renderBidirectionalBraille(graphW, innerH, rxHist, txHist, maxRx, maxTx)
+	}
 
 	var contentLines []string
 	legendStart := (innerH - len(legend)) / 2
@@ -966,8 +1516,8 @@ func renderBtopNetBox(width, height int, modeLabel, ifaceName, ipStr string, rxR
 		legendStart = 0
 	}
 
+	mid := innerH / 2
 	for r := 0; r < innerH; r++ {
-		// Scale text on the left side (10K on top and 10K at bottom matching btop layout)
 		scaleStr := "    "
 		if r == 0 {
 			scaleStr = fmt.Sprintf("%-4s", formatShortScale(rxPeak))
@@ -976,20 +1526,25 @@ func renderBtopNetBox(width, height int, modeLabel, ifaceName, ipStr string, rxR
 		}
 
 		graphStr := brailleLines[r]
+		if r < mid {
+			graphStr = styleCyan.Render(graphStr)
+		} else if r > mid {
+			graphStr = styleWarn.Render(graphStr)
+		} else {
+			graphStr = styleBorderNet.Render(strings.Repeat("┄", graphW))
+		}
 
-		// Floating legend on the right side
 		legStr := strings.Repeat(" ", legendW)
 		if r >= legendStart && r < legendStart+len(legend) {
 			legStr = legend[r-legendStart]
 		}
 
-		row := fmt.Sprintf("%s %s %s", scaleStr, graphStr, legStr)
+		row := fmt.Sprintf("%s %s %s", styleMuted.Render(scaleStr), graphStr, legStr)
 		contentLines = append(contentLines, row)
 	}
 
-	tabs := []string{"³net", modeLabel + ": " + ipStr}
 	rightTitle := fmt.Sprintf("sync auto zero ↢b %s n↣", ifaceName)
-	return renderBtopBox(width, height, tabs, "", rightTitle, contentLines)
+	return renderStyledBtopBox(width, height, styleBorderNet, styleTabNet, tabs, "", rightTitle, "", "", contentLines)
 }
 
 func formatCardTop(title string, width int) string {
@@ -1018,31 +1573,31 @@ func formatCardBot(width int) string {
 	return "└" + strings.Repeat("─", max(0, width-2)) + "┘"
 }
 
-// renderHotspotBox renders Box 2 [²hotspot] [stealth-nat] with dual-card architecture and visual routing pipeline.
+// renderHotspotBox renders Box 2 in authentic btop ²mem layout: full-width titled hairline sections, Braille lease meters, and ASCII routing art.
 func renderHotspotBox(width, height int, cfg Config, clientsCount int) string {
 	innerW := width - 4
 	innerH := height - 2
-	tabs := []string{"²hotspot", "stealth-nat"}
+	tabs := []string{"²hotspot", "ap0"}
 	if cfg.VPNActive {
 		tabs = append(tabs, "vpn")
 	}
 
 	if innerW < 30 || innerH < 4 {
-		return renderBtopBox(width, height, tabs, "", "", nil)
+		return renderStyledBtopBox(width, height, styleBorderAP, styleTabAP, tabs, "", "", "", "", nil)
 	}
 
-	hotspotStatus := "DISABLED"
-	if cfg.HotspotActive {
-		hotspotStatus = fmt.Sprintf("ACTIVE (%s)", cfg.SSID)
+	apGateway := cfg.APGateway
+	if apGateway == "" {
+		apGateway = "10.42.0.1"
 	}
-	if cfg.VPNActive && cfg.VPNIface != "" {
-		if cfg.HotspotActive {
-			hotspotStatus += fmt.Sprintf(" · VPN: %s", cfg.VPNIface)
-		} else {
-			hotspotStatus = fmt.Sprintf("VPN: %s", cfg.VPNIface)
-		}
+	apMAC := cfg.APMAC
+	if apMAC == "" {
+		apMAC = "N/A"
 	}
-
+	radioLine := "802.11n HT20"
+	if cfg.APChannel > 0 && cfg.APBand != "" {
+		radioLine = fmt.Sprintf("Ch %d · %s HT20", cfg.APChannel, cfg.APBand)
+	}
 	wanTarget := cfg.WANIface
 	if cfg.VPNActive && cfg.VPNIface != "" {
 		wanTarget = cfg.VPNIface + " (vpn)"
@@ -1050,94 +1605,77 @@ func renderHotspotBox(width, height int, cfg Config, clientsCount int) string {
 		wanTarget = "WAN"
 	}
 
-	leaseMeter := makeSolidMeter(clientsCount, 41, 8)
-
-	// If width is sufficient (>= 50 characters), use centered dual-card architecture
-	if innerW >= 50 && innerH >= 7 {
-		c1W := (innerW - 1) / 2
-		c2W := innerW - 1 - c1W
-
-		c1Lines := []string{
-			formatCardTop("Wi-Fi AP (ap0)", c1W),
-			formatCardLine(fmt.Sprintf("SSID: %s", cfg.SSID), c1W),
-			formatCardLine("Ch 36 · 5 GHz (80 MHz)", c1W),
-			formatCardLine("IP:   10.42.0.1/24", c1W),
-			formatCardLine("MAC:  9e:12:21:07:03:5f", c1W),
-			formatCardLine(fmt.Sprintf("DHCP: %s %d/41", leaseMeter, clientsCount), c1W),
-			formatCardBot(c1W),
+	statusBadge := styleMuted.Render("○ DISABLED")
+	hotspotRight := "DISABLED"
+	if cfg.HotspotActive {
+		if cfg.HotspotHealthy || cfg.SnapshotChan == nil {
+			statusBadge = styleGood.Bold(true).Render("● ACTIVE")
+			hotspotRight = "HEALTHY"
+		} else {
+			statusBadge = styleAlert.Render("● DEGRADED")
+			hotspotRight = "DEGRADED"
 		}
-
-		c2Lines := []string{
-			formatCardTop("Stealth NAT Pipeline", c2W),
-			formatCardLine(fmt.Sprintf("Flow: [ap0] ──► [%s]", wanTarget), c2W),
-			formatCardLine(fmt.Sprintf("NAT:  MASQ -> %s", wanTarget), c2W),
-			formatCardLine("DNS:  DNAT 53 -> Local", c2W),
-			formatCardLine("Sys:  route_localnet=1", c2W),
-			formatCardLine("Fwd:  ESTABLISHED ACCEPT", c2W),
-			formatCardBot(c2W),
-		}
-
-		cardH := len(c1Lines)
-		padTop := (innerH - cardH) / 2
-		if padTop < 0 {
-			padTop = 0
-		}
-		padBot := innerH - cardH - padTop
-		if padBot < 0 {
-			padBot = 0
-		}
-
-		totalCardsW := c1W + 1 + c2W
-		leftPad := (innerW - totalCardsW) / 2
-		if leftPad < 0 {
-			leftPad = 0
-		}
-		rightPad := innerW - totalCardsW - leftPad
-		if rightPad < 0 {
-			rightPad = 0
-		}
-
-		var merged []string
-		for r := 0; r < padTop; r++ {
-			merged = append(merged, strings.Repeat(" ", innerW))
-		}
-		for r := 0; r < cardH; r++ {
-			l1 := c1Lines[r]
-			l2 := c2Lines[r]
-			row := strings.Repeat(" ", leftPad) + l1 + " " + l2 + strings.Repeat(" ", rightPad)
-			merged = append(merged, row)
-		}
-		for r := 0; r < padBot; r++ {
-			merged = append(merged, strings.Repeat(" ", innerW))
-		}
-
-		return renderBtopBox(width, height, tabs, "", hotspotStatus, merged)
 	}
 
-	// Responsive tiered layout for constrained widths with vertical centering
-	singleLines := []string{
-		"── Wi-Fi AP [ap0: 10.42.0.1/24] ───────────────────────",
-		fmt.Sprintf("SSID: %s  ·  5180 MHz (Ch 36 / 80 MHz)", cfg.SSID),
-		"BSSID: 9e:12:21:07:03:5f  ·  Mode: 802.11ac Virtual AP",
-		fmt.Sprintf("DHCP: %s %d/41 leases (10.42.0.10 - .50)", leaseMeter, clientsCount),
-		"── Stealth NAT & Kernel Pipeline ───────────────────────",
-		fmt.Sprintf("[ap0] ──► [DNAT :53] ──► [MASQUERADE] ──► [%s]", wanTarget),
-		fmt.Sprintf("NAT: MASQUERADE -> %s  ·  DNS: Local DoH", wanTarget),
-		"Martian: route_localnet=1  ·  Forward: ACCEPT",
+	leasePct := (clientsCount * 100) / 41
+	if leasePct > 100 {
+		leasePct = 100
 	}
-	sPadTop := (innerH - len(singleLines)) / 2
-	if sPadTop < 0 {
-		sPadTop = 0
+	meterW := innerW
+	if meterW < 10 {
+		meterW = 10
 	}
-	var centeredSingle []string
-	for r := 0; r < sPadTop; r++ {
-		centeredSingle = append(centeredSingle, strings.Repeat(" ", innerW))
+	leaseBar := makeBrailleMeter(clientsCount, 41, meterW, styleGood)
+	shieldBar := makeBrailleMeter(1, 1, meterW, styleCyan)
+	if !cfg.HotspotActive {
+		shieldBar = makeBrailleMeter(0, 1, meterW, styleMuted)
 	}
-	centeredSingle = append(centeredSingle, singleLines...)
-	for len(centeredSingle) < innerH {
-		centeredSingle = append(centeredSingle, strings.Repeat(" ", innerW))
+
+	// Build clean full-width btop ²mem-style rows
+	ssidName := cfg.SSID
+	if ssidName == "" {
+		ssidName = "none"
 	}
-	return renderBtopBox(width, height, tabs, "", hotspotStatus, centeredSingle)
+	topHeaderLeft := styleHeaderCol.Render("SSID: "+ssidName) + "  " + statusBadge
+	topHeaderRight := styleGood.Render(apGateway + "/24")
+	topPad := innerW - lipgloss.Width(topHeaderLeft) - lipgloss.Width(topHeaderRight)
+	if topPad < 1 {
+		topPad = 1
+	}
+
+	pipelineArt := fmt.Sprintf("  %s %s %s %s %s %s %s",
+		styleGood.Bold(true).Render("ap0"),
+		styleMuted.Render("══►"),
+		styleCyan.Render("[DNAT :53]"),
+		styleMuted.Render("══►"),
+		styleWarn.Render("[MASQ]"),
+		styleMuted.Render("══►"),
+		styleAccent.Bold(true).Render(wanTarget),
+	)
+
+	lines := []string{
+		topHeaderLeft + strings.Repeat(" ", topPad) + topHeaderRight,
+		makeHairlineDivider(innerW, styleBorderAP, styleTabAP, "Wi-Fi AP (ap0)", radioLine),
+		fmt.Sprintf("  %s %-18s  %s %s", styleMuted.Render("MAC:"), styleHeaderCol.Render(apMAC), styleMuted.Render("Isolate:"), styleGood.Render("ap_isolate=1")),
+		makeHairlineDivider(innerW, styleBorderAP, styleTabAP, fmt.Sprintf("DHCP Pool (%d%%)", leasePct), fmt.Sprintf("%d/41 leases", clientsCount)),
+		leaseBar,
+		makeHairlineDivider(innerW, styleBorderAP, styleTabAP, "NAT & Firewall Pipeline", "INPUT DROP · IPv6 DROP"),
+		pipelineArt,
+		shieldBar,
+	}
+
+	// Vertically center if extra height is available
+	var contentLines []string
+	padTop := (innerH - len(lines)) / 2
+	if padTop < 0 {
+		padTop = 0
+	}
+	for r := 0; r < padTop; r++ {
+		contentLines = append(contentLines, "")
+	}
+	contentLines = append(contentLines, lines...)
+
+	return renderStyledBtopBox(width, height, styleBorderAP, styleTabAP, tabs, "", hotspotRight, "", "", contentLines)
 }
 
 // View renders full-screen grid matching btop layout.
@@ -1151,40 +1689,51 @@ func (m Model) View() string {
 
 	totalW := m.width
 	totalH := m.height
-	if totalW < 100 {
-		totalW = 100
+	if totalW < 80 {
+		totalW = 80
 	}
-	if totalH < 28 {
-		totalH = 28
+	if totalH < 24 {
+		totalH = 24
+	}
+
+	if m.overlay != overlayNone {
+		switch m.overlay {
+		case overlayMainMenu:
+			return m.renderMainMenuOverlay(totalW, totalH)
+		case overlayOptions:
+			return m.renderOptionsOverlay(totalW, totalH)
+		case overlayHelp:
+			return m.renderHelpOverlay(totalW, totalH)
+		}
 	}
 
 	uptime := time.Since(m.startTime).Round(time.Second)
 	currTime := time.Now().Format("15:04:05")
 
 	// ==========================================
-	// 1. TOP BOX: [¹ebpf-tcx] [dpi-scrambler]
+	// 1. TOP BOX: [¹ebpf-tcx] [tls-telemetry]
 	// ==========================================
 	topHeight := int(float64(totalH) * 0.34)
 	if topHeight < 11 {
 		topHeight = 11
 	}
 
-	topBoxStr := renderEbpfBox(totalW, topHeight, currTime, uptime, m.cfg.WANIface,
+	topBoxStr := renderEbpfBox(totalW, topHeight, currTime, uptime, m.cfg, m.useBlockGraph,
 		m.clampRate, m.peakClampRate, m.totalClampCount, m.clampHistory,
 		m.dnsRate, m.peakDNSRate, m.totalDNSCount, m.avgDNSLatency, m.dnsHistory,
-		m.totalHelloCount)
+		m.helloRate, m.totalHelloCount, m.totalDropCount)
 
 	// ==========================================
 	// 2. BOTTOM SECTION: TWO-COLUMN GRID
 	// ==========================================
 	bottomH := totalH - topHeight - 1
 	leftW := int(float64(totalW) * 0.44)
-	if leftW < 46 {
-		leftW = 46
+	if leftW < 38 {
+		leftW = 38
 	}
 	rightW := totalW - leftW
 
-	// --- 2A. BOX 2: [²hotspot] [stealth-nat] (Top Left) ---
+	// --- 2A. BOX 2: [²hotspot] [nat-firewall] (Top Left) ---
 	box2H := int(float64(bottomH) * 0.50)
 	box2Str := renderHotspotBox(leftW, box2H, m.cfg, len(m.clients))
 
@@ -1199,7 +1748,10 @@ func (m Model) View() string {
 	if m.netModeIdx == 1 && m.cfg.HotspotActive {
 		netModeLabel = "LAN"
 		netIface = "ap0"
-		netIP = "10.42.0.1"
+		netIP = m.cfg.APGateway
+		if netIP == "" {
+			netIP = "10.42.0.1"
+		}
 		netRxRate = m.apRxRate
 		netTxRate = m.apTxRate
 		netRxPeak = m.apRxPeak
@@ -1213,7 +1765,7 @@ func (m Model) View() string {
 		netIface = m.cfg.WANIface
 		netIP = m.cfg.WANIP
 		if netIP == "" {
-			netIP = "10.100.2.185"
+			netIP = "N/A"
 		}
 		netRxRate = m.rxRate
 		netTxRate = m.txRate
@@ -1225,32 +1777,47 @@ func (m Model) View() string {
 		netTxHist = m.txHistory
 	}
 
-	box3Str := renderBtopNetBox(leftW, box3H, netModeLabel, netIface, netIP,
+	box3Str := renderBtopNetBox(leftW, box3H, netModeLabel, netIface, netIP, m.useBlockGraph,
 		netRxRate, netTxRate, netRxPeak, netTxPeak, netTotalRx, netTotalTx, netRxHist, netTxHist)
 
 	leftCol := lipgloss.JoinVertical(lipgloss.Left, box2Str, box3Str)
 
-	// --- 2C. BOX 4: [⁴stations & inspector] (Right Column, Full Height) ---
-	box4Tabs := []string{"⁴stations & inspector"}
+	// --- 2C. BOX 4: [⁴stations] [filter] [pause] (Right Column, Full Height, btop ⁴proc style) ---
+	activeTabLabel := "1:all"
+	switch m.feedFilterMode {
+	case 1:
+		activeTabLabel = "2:dns"
+	case 2:
+		activeTabLabel = "3:proc"
+	case 3:
+		activeTabLabel = "4:blk"
+	}
+	box4Tabs := []string{"⁴stations", activeTabLabel}
+	if m.feedPaused {
+		box4Tabs = append(box4Tabs, "PAUSED")
+	}
+	if m.searchQuery != "" || m.searchActive {
+		box4Tabs = append(box4Tabs, "filter")
+	}
 	box4Right := fmt.Sprintf("Clients: %d", len(m.clients))
 
 	var box4Lines []string
 	box4InnerW := rightW - 4
 
 	// Client Table Header (adaptive to column width)
-	hostW := 16
+	hostW := 14
 	if box4InnerW < 72 {
-		hostW = 12
+		hostW = 10
 	}
-	headerLine := fmt.Sprintf("  %-*s %-15s %-17s %-9s %-8s",
-		hostW, "HOSTNAME", "IP ADDRESS", "MAC ADDRESS", "SIGNAL", "SPEED")
+	headerLine := styleHeaderCol.Render(fmt.Sprintf("  %-*s %-15s %-9s %-9s %-10s",
+		hostW, "HOSTNAME", "IP ADDRESS", "SIGNAL", "TRAFFIC", "SPEED/STATE"))
 	box4Lines = append(box4Lines, headerLine)
-	box4Lines = append(box4Lines, strings.Repeat("─", box4InnerW))
+	box4Lines = append(box4Lines, styleMuted.Render(strings.Repeat("─", box4InnerW)))
 
-	// Client rows with arrow selection and scrolling
+	// Client rows with arrow selection, traffic bytes, and block status
 	maxClientRows := 5
 	if len(m.clients) == 0 {
-		box4Lines = append(box4Lines, "  No active wireless stations connected yet.")
+		box4Lines = append(box4Lines, styleMuted.Render("  No active wireless stations connected yet."))
 	} else {
 		if m.selectedIdx < 0 {
 			m.selectedIdx = 0
@@ -1271,48 +1838,51 @@ func (m Model) View() string {
 		for i := startClientIdx; i < endClientIdx; i++ {
 			c := m.clients[i]
 			prefix := "  "
-			suffix := ""
 			isSelected := (i == m.selectedIdx && m.focusPane == 0)
 			if isSelected {
 				prefix = "▸ "
 			}
-			if m.filterClientIP == c.IP {
-				suffix += " [FILTERED]"
+			trafficStr := formatBytes(c.RxBytes + c.TxBytes)
+			stateStr := runewidth.Truncate(c.TxBitrate, 10, "")
+			if c.Blocked {
+				stateStr = "[BLOCKED]"
+			} else if m.filterClientIP == c.IP {
+				stateStr = "[FILTER]"
 			}
 
-			line := fmt.Sprintf("%s%-*s %-15s %-17s %-9s %-8s%s",
+			rawLine := fmt.Sprintf("%s%-*s %-15s %-9s %-9s %-10s",
 				prefix,
 				hostW,
 				runewidth.Truncate(c.Hostname, hostW, "…"),
 				c.IP,
-				c.MAC,
 				c.Signal,
-				runewidth.Truncate(c.TxBitrate, 8, ""),
-				suffix,
+				trafficStr,
+				stateStr,
 			)
 			if isSelected {
-				line = lipgloss.NewStyle().Bold(true).Reverse(true).Render(line)
+				if pad := box4InnerW - lipgloss.Width(rawLine); pad > 0 {
+					rawLine += strings.Repeat(" ", pad)
+				}
+				box4Lines = append(box4Lines, styleSelectedRow.Render(rawLine))
+			} else if c.Blocked {
+				box4Lines = append(box4Lines, styleAlert.Render(rawLine))
+			} else {
+				box4Lines = append(box4Lines, rawLine)
 			}
-			box4Lines = append(box4Lines, line)
 		}
 	}
 
-	// Separator to Live Feed
-	box4Lines = append(box4Lines, "")
-
-	// Filter logs if client IP filter is active
-	var displayLogs []string
-	if m.filterClientIP != "" {
-		for _, l := range m.logs {
-			if strings.Contains(l, m.filterClientIP) {
-				displayLogs = append(displayLogs, l)
-			}
-		}
-		if len(displayLogs) == 0 {
-			displayLogs = append(displayLogs, fmt.Sprintf("No activity recorded yet for %s.", m.filterClientIP))
-		}
+	// Separator / Status banner to Live Feed
+	if m.statusMsg != "" {
+		box4Lines = append(box4Lines, styleWarn.Render("  "+m.statusMsg))
 	} else {
-		displayLogs = m.logs
+		box4Lines = append(box4Lines, "")
+	}
+
+	// Filter logs by feed mode (All / DNS / SOCK / Blocked), client IP, and search query
+	displayLogs := m.filteredLogs()
+	if len(displayLogs) == 0 && (m.filterClientIP != "" || m.feedFilterMode != 0 || m.searchQuery != "") {
+		displayLogs = append(displayLogs, "No matching activity recorded yet.")
 	}
 
 	// Clamp selectedLogIdx to displayLogs boundaries
@@ -1329,23 +1899,43 @@ func (m Model) View() string {
 		currentLogNum = 0
 	}
 
-	filterLabel := "LIVE SECURITY & DNS INSPECTION FEED"
+	modeTag := "ALL"
+	switch m.feedFilterMode {
+	case 1:
+		modeTag = "DNS"
+	case 2:
+		modeTag = "PROC"
+	case 3:
+		modeTag = "BLOCKED"
+	}
+
+	pauseTag := ""
+	if m.feedPaused {
+		pauseTag = " · PAUSED"
+	}
+	searchTag := ""
+	if m.searchActive {
+		searchTag = fmt.Sprintf(" · /%s_", m.searchQuery)
+	} else if m.searchQuery != "" {
+		searchTag = fmt.Sprintf(" · /%s", m.searchQuery)
+	}
+
+	filterLabel := fmt.Sprintf("LIVE FEED [%s%s%s]", modeTag, pauseTag, searchTag)
 	if m.focusPane == 1 {
 		if m.filterClientIP != "" {
-			filterLabel = fmt.Sprintf("LIVE FEED [FILTERED: %s · SELECTOR %d/%d] (↑/↓ select, Tab stations, Esc clear)", m.filterClientIP, currentLogNum, totalLogs)
+			filterLabel = fmt.Sprintf("LIVE FEED [FILTERED: %s · %s · SELECTOR %d/%d%s%s]", m.filterClientIP, modeTag, currentLogNum, totalLogs, pauseTag, searchTag)
 		} else {
-			filterLabel = fmt.Sprintf("LIVE FEED [ACTIVE · SELECTOR %d/%d] (↑/↓ select & scroll, End latest, Tab stations)", currentLogNum, totalLogs)
+			filterLabel = fmt.Sprintf("LIVE FEED [ACTIVE · %s · SELECTOR %d/%d%s%s]", modeTag, currentLogNum, totalLogs, pauseTag, searchTag)
 		}
 	} else if m.filterClientIP != "" {
-		filterLabel = fmt.Sprintf("LIVE FEED [FILTERED: %s · %d items] (Enter/Esc show all, Tab for live feed)", m.filterClientIP, totalLogs)
+		filterLabel = fmt.Sprintf("LIVE FEED [FILTERED: %s · %s · %d items%s%s]", m.filterClientIP, modeTag, totalLogs, pauseTag, searchTag)
 	}
-	box4Lines = append(box4Lines, filterLabel)
-	box4Lines = append(box4Lines, strings.Repeat("─", box4InnerW))
+	box4Lines = append(box4Lines, styleTabFeed.Render(filterLabel))
+	box4Lines = append(box4Lines, styleMuted.Render(strings.Repeat("─", box4InnerW)))
 
-	// Live Logs with SELECTOR & SCROLLING VIEWPORT
+	// Live Logs with btop-style SELECTOR BAR & VERTICAL SCROLLBAR (↑ █ ↓)
 	remainingLogRows := (box4H_rows(bottomH)) - len(box4Lines)
 	if remainingLogRows > 0 {
-		// Ensure m.selectedLogIdx is always visible in viewport
 		if m.selectedLogIdx < m.logViewportStart {
 			m.logViewportStart = m.selectedLogIdx
 		}
@@ -1363,44 +1953,85 @@ func (m Model) View() string {
 			m.logViewportStart = 0
 		}
 
-		startIdx := m.logViewportStart
-		endIdx := startIdx + remainingLogRows
-		if endIdx > len(displayLogs) {
-			endIdx = len(displayLogs)
+		// Compute proportional btop scrollbar thumb position
+		trackRows := remainingLogRows - 2
+		thumbStart, thumbSize := 0, 0
+		if trackRows > 0 && len(displayLogs) > 0 {
+			thumbSize = max(1, (trackRows*remainingLogRows)/max(len(displayLogs), remainingLogRows))
+			if maxStart > 0 {
+				thumbStart = (m.logViewportStart * (trackRows - thumbSize)) / maxStart
+			}
 		}
 
-		for i := startIdx; i < endIdx; i++ {
-			line := displayLogs[i]
-			isSelected := (i == m.selectedLogIdx && m.focusPane == 1)
-			if isSelected {
-				line = lipgloss.NewStyle().Bold(true).Reverse(true).Render("▸ " + line)
+		logContentW := box4InnerW - 2 // reserve 2 chars on right for " " + scrollbar glyph
+		if logContentW < 10 {
+			logContentW = 10
+		}
+
+		for row := 0; row < remainingLogRows; row++ {
+			idx := m.logViewportStart + row
+			var lineStr string
+			if idx < len(displayLogs) {
+				raw := displayLogs[idx]
+				isSelected := (idx == m.selectedLogIdx && m.focusPane == 1)
+				if isSelected {
+					plain := runewidth.Truncate("▸ "+raw, logContentW, "…")
+					if pad := logContentW - lipgloss.Width(plain); pad > 0 {
+						plain += strings.Repeat(" ", pad)
+					}
+					lineStr = styleSelectedRow.Render(plain)
+				} else {
+					truncated := runewidth.Truncate(raw, logContentW-2, "…")
+					colored := "  " + colorizeLogLine(truncated)
+					if pad := logContentW - lipgloss.Width(colored); pad > 0 {
+						colored += strings.Repeat(" ", pad)
+					}
+					lineStr = colored
+				}
 			} else {
-				line = "  " + line
+				lineStr = strings.Repeat(" ", logContentW)
 			}
-			box4Lines = append(box4Lines, line)
+
+			// Right-edge btop scrollbar glyph
+			var sbGlyph string
+			switch {
+			case row == 0:
+				sbGlyph = styleTabFeed.Render("↑")
+			case row == remainingLogRows-1:
+				sbGlyph = styleTabFeed.Render("↓")
+			default:
+				trackIdx := row - 1
+				if trackIdx >= thumbStart && trackIdx < thumbStart+thumbSize {
+					sbGlyph = styleTabFeed.Render("█")
+				} else {
+					sbGlyph = styleMuted.Render("│")
+				}
+			}
+			box4Lines = append(box4Lines, lineStr+" "+sbGlyph)
 		}
 	}
 
-	box4Str := renderBtopBox(rightW, bottomH, box4Tabs, "", box4Right, box4Lines)
+	box4BottomLeft := "↑↓ select  ↵ filter  K kick  X block"
+	if m.focusPane == 1 {
+		box4BottomLeft = "↑↓ scroll  B sinkhole  / search  Space pause"
+	}
+	box4BottomRight := fmt.Sprintf("%d/%d", currentLogNum, totalLogs)
+	box4Str := renderStyledBtopBox(rightW, bottomH, styleBorderFeed, styleTabFeed, box4Tabs, "", box4Right, box4BottomLeft, box4BottomRight, box4Lines)
 
 	// Join Left and Right Columns
 	bottomSection := lipgloss.JoinHorizontal(lipgloss.Top, leftCol, box4Str)
 
-	// ==========================================
-	// 3. FOOTER LINE (btop style, centered)
-	// ==========================================
-	footerStyle := lipgloss.NewStyle().
-		Faint(true).
-		Width(totalW).
-		Align(lipgloss.Center)
+	// 3. FOOTER LINE (single line, exact width, never wraps)
 	quitAction := "quit"
 	if m.cfg.IsRemoteClient {
 		quitAction = "detach"
 	}
-	footerMsg := fmt.Sprintf("tab switch focus   ↑/↓ select station   ↵ filter   b/n switch WAN/LAN   c clear   q %s", quitAction)
-	if m.focusPane == 1 {
-		footerMsg = fmt.Sprintf("tab switch focus   ↑/↓ select log   PgUp/PgDn page   End latest   b/n switch WAN/LAN   c clear   q %s", quitAction)
-	}
+	footerMsg := fmt.Sprintf("Esc menu   o options   ? help   tab focus   1-4 mode   / search   Space pause   b/n net   q %s", quitAction)
+	footerMsg = runewidth.Truncate(footerMsg, totalW, "…")
+	footerStyle := lipgloss.NewStyle().
+		Faint(true).
+		Width(totalW).
+		Align(lipgloss.Center)
 	footer := footerStyle.Render(footerMsg)
 
 	return lipgloss.JoinVertical(lipgloss.Left, topBoxStr, bottomSection, footer)

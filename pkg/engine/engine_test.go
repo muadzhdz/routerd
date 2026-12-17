@@ -131,3 +131,14 @@ func TestProcessEventsChannel(t *testing.T) {
 		t.Fatal("expected event in channel")
 	}
 }
+
+func TestEngineXDPStatus(t *testing.T) {
+	eng := &Engine{}
+	if got := eng.XDPStatus(); got != "DISABLED" {
+		t.Fatalf("expected default XDPStatus DISABLED, got %s", got)
+	}
+	eng.xdpActiveMode = "GENERIC"
+	if got := eng.XDPStatus(); got != "GENERIC" {
+		t.Fatalf("expected XDPStatus GENERIC, got %s", got)
+	}
+}

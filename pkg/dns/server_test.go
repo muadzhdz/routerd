@@ -2,6 +2,7 @@ package dns
 
 import (
 	"encoding/binary"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -127,5 +128,71 @@ func TestServerMultiListenAddrs(t *testing.T) {
 
 	if len(srv.pcs) != 2 {
 		t.Fatalf("expected 2 active packet connections, got %d", len(srv.pcs))
+	}
+	if len(srv.tcpListeners) != 2 {
+		t.Fatalf("expected 2 active TCP listeners, got %d", len(srv.tcpListeners))
+	}
+}
+
+func TestServerTCPSinkhole(t *testing.T) {
+	srv, err := NewServer(ServerConfig{
+		ListenAddr:     "127.0.0.1:0",
+		QueryTimeout:   1 * time.Second,
+		CacheEntries:   50,
+		MaxConcurrency: 16,
+		BlockAds:       true,
+	})
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+	srv.Filter().Add("tracker.example.com")
+
+	if err := srv.Start(); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer srv.Close()
+
+	tcpAddr := srv.tcpListeners[0].Addr().String()
+	conn, err := net.DialTimeout("tcp", tcpAddr, 1*time.Second)
+	if err != nil {
+		t.Fatalf("failed to dial TCP DNS listener: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	query := buildMockQuery("sub.tracker.example.com", TypeA, 0x4242)
+	var lenBuf [2]byte
+	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(query)))
+	if _, err := conn.Write(lenBuf[:]); err != nil {
+		t.Fatalf("failed to write TCP length prefix: %v", err)
+	}
+	if _, err := conn.Write(query); err != nil {
+		t.Fatalf("failed to write TCP query: %v", err)
+	}
+
+	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		t.Fatalf("failed to read TCP response length: %v", err)
+	}
+	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	resp := make([]byte, respLen)
+	if _, err := io.ReadFull(conn, resp); err != nil {
+		t.Fatalf("failed to read TCP response body: %v", err)
+	}
+
+	if tid := binary.BigEndian.Uint16(resp[0:2]); tid != 0x4242 {
+		t.Errorf("expected TID 0x4242, got 0x%x", tid)
+	}
+	if rdata := resp[len(resp)-4:]; rdata[0] != 0 || rdata[1] != 0 || rdata[2] != 0 || rdata[3] != 0 {
+		t.Errorf("expected 0.0.0.0 sinkhole over TCP, got %v", rdata)
+	}
+}
+
+func TestServerConcurrencyCapDefault(t *testing.T) {
+	srv, err := NewServer(ServerConfig{ListenAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cap(srv.sem) != defaultMaxConcurrency {
+		t.Fatalf("expected semaphore cap %d, got %d", defaultMaxConcurrency, cap(srv.sem))
 	}
 }

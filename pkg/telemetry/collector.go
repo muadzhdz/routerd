@@ -24,14 +24,16 @@ type BandwidthStats struct {
 
 // Snapshot represents atomic telemetry data sampled at a specific time interval.
 type Snapshot struct {
-	WAN            BandwidthStats
-	LAN            BandwidthStats
-	ClampedPackets uint64
-	ClampRate      int
-	PeakClampRate  int
-	ClientHellos   uint64
-	ClampHistory   []int
-	Clients        []hotspot.ConnectedClient
+	WAN             BandwidthStats
+	LAN             BandwidthStats
+	ClampedPackets  uint64
+	ClampRate       int
+	PeakClampRate   int
+	ClientHellos    uint64
+	ClientHelloRate int
+	DroppedPackets  uint64
+	ClampHistory    []int
+	Clients         []hotspot.ConnectedClient
 }
 
 // Config carries configuration for initializing the Telemetry Collector.
@@ -67,6 +69,7 @@ type Collector struct {
 
 	// eBPF State
 	prevClampCount uint64
+	prevHelloCount uint64
 	peakClampRate  int
 	clampHist      []int
 
@@ -102,6 +105,7 @@ func NewCollector(cfg Config) *Collector {
 	if c.cfg.StatsProvider != nil {
 		if snap, err := c.cfg.StatsProvider.Stats(); err == nil {
 			c.prevClampCount = snap.ClampedPackets
+			c.prevHelloCount = snap.ClientHellos
 		}
 	}
 
@@ -118,10 +122,12 @@ func (c *Collector) Sample() Snapshot {
 	// 1. Sampling eBPF Engine Stats
 	var currentClamp uint64
 	var currentHello uint64
+	var currentDrops uint64
 	if c.cfg.StatsProvider != nil {
 		if s, err := c.cfg.StatsProvider.Stats(); err == nil {
 			currentClamp = s.ClampedPackets
 			currentHello = s.ClientHellos
+			currentDrops = s.DroppedPackets
 		}
 	}
 
@@ -134,10 +140,18 @@ func (c *Collector) Sample() Snapshot {
 	}
 	c.prevClampCount = currentClamp
 
+	var helloRate int
+	if currentHello >= c.prevHelloCount {
+		helloRate = int(currentHello - c.prevHelloCount)
+	}
+	c.prevHelloCount = currentHello
+
 	c.clampHist = append(c.clampHist[1:], clampRate)
 
 	snap.ClampedPackets = currentClamp
 	snap.ClientHellos = currentHello
+	snap.ClientHelloRate = helloRate
+	snap.DroppedPackets = currentDrops
 	snap.ClampRate = clampRate
 	snap.PeakClampRate = c.peakClampRate
 	snap.ClampHistory = make([]int, HistorySize)

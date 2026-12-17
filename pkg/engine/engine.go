@@ -63,17 +63,18 @@ type ProcessEvent struct {
 }
 
 type Engine struct {
-	cfg          Config
-	iface        *net.Interface
-	objs         bpf.BpfObjects
-	tcxEgress    link.Link
-	tcxIngress   link.Link
-	xdpLink      link.Link
-	tpLink       link.Link
-	ringReader   *ringbuf.Reader
-	procEventsCh chan ProcessEvent
-	mu           sync.Mutex
-	closed       bool
+	cfg           Config
+	iface         *net.Interface
+	objs          bpf.BpfObjects
+	tcxEgress     link.Link
+	tcxIngress    link.Link
+	xdpLink       link.Link
+	xdpActiveMode string
+	tpLink        link.Link
+	ringReader    *ringbuf.Reader
+	procEventsCh  chan ProcessEvent
+	mu            sync.Mutex
+	closed        bool
 }
 
 // Start raises kernel rlimit, loads BPF programs, and attaches TCX and XDP hooks
@@ -101,9 +102,10 @@ func Start(cfg Config) (*Engine, error) {
 	}
 
 	eng := &Engine{
-		cfg:          cfg,
-		iface:        iface,
-		procEventsCh: make(chan ProcessEvent, 256),
+		cfg:           cfg,
+		iface:         iface,
+		xdpActiveMode: "DISABLED",
+		procEventsCh:  make(chan ProcessEvent, 256),
 	}
 
 	// 3. Load eBPF objects into kernel
@@ -183,6 +185,11 @@ func Start(cfg Config) (*Engine, error) {
 			}
 		} else {
 			eng.xdpLink = lXdp
+			if xdpFlags == link.XDPDriverMode {
+				eng.xdpActiveMode = "DRIVER"
+			} else {
+				eng.xdpActiveMode = "GENERIC"
+			}
 		}
 	}
 
@@ -212,6 +219,16 @@ func (e *Engine) InterfaceName() string {
 // Interface returns the active *net.Interface pointer.
 func (e *Engine) Interface() *net.Interface {
 	return e.iface
+}
+
+// XDPStatus returns the actual attached XDP mode: "DRIVER", "GENERIC", or "DISABLED".
+func (e *Engine) XDPStatus() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.xdpActiveMode == "" {
+		return "DISABLED"
+	}
+	return e.xdpActiveMode
 }
 
 // Stats reads the latest counter values from kernel BPF maps.

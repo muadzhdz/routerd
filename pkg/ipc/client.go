@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/muadzhdz/routerd/pkg/dns"
+	"github.com/muadzhdz/routerd/pkg/engine"
 	"github.com/muadzhdz/routerd/pkg/telemetry"
 )
 
@@ -20,6 +21,7 @@ type Client struct {
 	conn       net.Conn
 	snapshots  chan telemetry.Snapshot
 	dnsEvents  chan dns.DNSEvent
+	procEvents chan engine.ProcessEvent
 	responses  chan ResponsePayload
 	pongs      chan struct{}
 	closeOnce  sync.Once
@@ -36,10 +38,16 @@ func NewClient(socketPath string) *Client {
 		socketPath: socketPath,
 		snapshots:  make(chan telemetry.Snapshot, 64),
 		dnsEvents:  make(chan dns.DNSEvent, 128),
+		procEvents: make(chan engine.ProcessEvent, 128),
 		responses:  make(chan ResponsePayload, 16),
 		pongs:      make(chan struct{}, 8),
 		stopChan:   make(chan struct{}),
 	}
+}
+
+// ProcessEvents returns the receive-only channel for streamed kernel process connect events.
+func (c *Client) ProcessEvents() <-chan engine.ProcessEvent {
+	return c.procEvents
 }
 
 // IsDaemonRunning checks whether an active routerd daemon is reachable on the socket path.
@@ -75,6 +83,7 @@ func (c *Client) readLoop() {
 	defer func() {
 		close(c.snapshots)
 		close(c.dnsEvents)
+		close(c.procEvents)
 		close(c.responses)
 		close(c.pongs)
 	}()
@@ -113,6 +122,15 @@ func (c *Client) readLoop() {
 			if err == nil {
 				select {
 				case c.dnsEvents <- ev:
+				default:
+				}
+			}
+
+		case TypeProcessEvent:
+			ev, err := DecodeProcessEvent(msg.Payload)
+			if err == nil {
+				select {
+				case c.procEvents <- ev:
 				default:
 				}
 			}

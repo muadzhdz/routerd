@@ -40,6 +40,17 @@ func (f *Filter) Add(domain string) {
 	f.blocked[d] = struct{}{}
 }
 
+// Remove deletes a domain from the in-memory blacklist.
+func (f *Filter) Remove(domain string) {
+	d := NormalizeDomain(domain)
+	if d == "" {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.blocked, d)
+}
+
 // LoadFile reads domains from a file supporting both /etc/hosts format
 // (e.g. '0.0.0.0 ad.com') and raw domain list format (e.g. 'ad.com').
 func (f *Filter) LoadFile(path string) (int, error) {

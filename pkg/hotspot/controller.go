@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -34,15 +35,59 @@ type Config struct {
 	ClientIsolation bool   // Default true (ap_isolate=1)
 }
 
-// Controller manages the lifecycle of hostapd, dnsmasq, and iptables Stealth NAT with LIFO rollback.
+// Controller manages the lifecycle of hostapd, dnsmasq, and iptables NAT with LIFO rollback.
 type Controller struct {
-	cfg        Config
-	mu         sync.Mutex
-	running    bool
-	healthy    bool
-	cleanups   []func()
-	hostapdCmd *exec.Cmd
-	dnsmasqCmd *exec.Cmd
+	cfg         Config
+	mu          sync.Mutex
+	running     bool
+	healthy     bool
+	channel     int
+	hwMode      string
+	apMAC       string
+	blockedMACs map[string]bool
+	cleanups    []func()
+	hostapdCmd  *exec.Cmd
+	dnsmasqCmd  *exec.Cmd
+}
+
+// ValidatePassphrase checks that a WPA2-PSK passphrase meets IEEE 802.11i length rules (8-63 chars).
+func ValidatePassphrase(pass string) error {
+	if len(pass) < 8 || len(pass) > 63 {
+		return fmt.Errorf("invalid Wi-Fi passphrase length (%d): WPA2-PSK requires 8-63 characters", len(pass))
+	}
+	return nil
+}
+
+// Channel returns the active radio channel of the AP interface.
+func (c *Controller) Channel() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.channel
+}
+
+// Band returns a human-readable band string ("5 GHz" or "2.4 GHz").
+func (c *Controller) Band() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.hwMode == "a" {
+		return "5 GHz"
+	}
+	if c.hwMode == "g" {
+		return "2.4 GHz"
+	}
+	return ""
+}
+
+// APMAC returns the active MAC address assigned to the virtual AP interface.
+func (c *Controller) APMAC() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.apMAC
+}
+
+// GatewayIP returns the IPv4 gateway address assigned to the virtual AP interface.
+func (c *Controller) GatewayIP() string {
+	return c.cfg.GatewayIP
 }
 
 // NewController creates a new AP Controller instance with default parameters.
@@ -60,7 +105,8 @@ func NewController(cfg Config) *Controller {
 		cfg.RunDir = defaultRunDir
 	}
 	return &Controller{
-		cfg: cfg,
+		cfg:         cfg,
+		blockedMACs: make(map[string]bool),
 	}
 }
 
@@ -95,6 +141,13 @@ func (c *Controller) Start() error {
 		return errors.New("AP Controller is already running")
 	}
 
+	if err := ValidatePassphrase(c.cfg.Password); err != nil {
+		return err
+	}
+	if c.cfg.Password == "routerd123" {
+		log.Println("WARNING: Hotspot is using the default passphrase ('routerd123'). Change PASSWORD in /etc/routerd/routerd.conf.")
+	}
+
 	log.Printf("HOTSPOT: Setting up virtual interface [%s] on top of [%s]...", c.cfg.APInterface, c.cfg.ParentIface)
 
 	// 1. Clean up lingering ap0 if present
@@ -102,6 +155,8 @@ func (c *Controller) Start() error {
 
 	// 2. Detect channel of parent interface
 	ch, hwMode := c.getWifiChannel(c.cfg.ParentIface)
+	c.channel = ch
+	c.hwMode = hwMode
 	log.Printf("HOTSPOT: Radio frequency sync -> Channel %d (Band %s)", ch, hwMode)
 
 	// 3. Create virtual interface ap0 with locally administered MAC
@@ -117,6 +172,11 @@ func (c *Controller) Start() error {
 		if out2, err2 := cmdFallback.CombinedOutput(); err2 != nil {
 			return fmt.Errorf("failed to create virtual AP interface: %s / %s (%w)", string(out), string(out2), err2)
 		}
+	}
+	if apIface, err := net.InterfaceByName(c.cfg.APInterface); err == nil && len(apIface.HardwareAddr) == 6 {
+		c.apMAC = apIface.HardwareAddr.String()
+	} else {
+		c.apMAC = vmac
 	}
 	c.addCleanup(func() {
 		_ = exec.Command("iw", "dev", c.cfg.APInterface, "del").Run()
@@ -194,11 +254,32 @@ rsn_pairwise=CCMP
 		return fmt.Errorf("hostapd CRASHED during driver/radio initialization:\n%s", string(logData))
 	}
 
-	// 8. Assign Gateway IP to ap0
-	_ = exec.Command("ip", "addr", "add", c.cfg.GatewayIP+"/24", "dev", c.cfg.APInterface).Run()
-	_ = exec.Command("ip", "link", "set", c.cfg.APInterface, "up").Run()
+	runCmd := func(name string, args ...string) error {
+		if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%s %v failed: %s (%w)", name, args, strings.TrimSpace(string(out)), err)
+		}
+		return nil
+	}
 
-	// 9. Launch dnsmasq
+	// 8. Assign Gateway IP to ap0
+	if err := runCmd("ip", "addr", "add", c.cfg.GatewayIP+"/24", "dev", c.cfg.APInterface); err != nil {
+		c.rollback()
+		return err
+	}
+	if err := runCmd("ip", "link", "set", c.cfg.APInterface, "up"); err != nil {
+		c.rollback()
+		return err
+	}
+
+	// 9. Launch dnsmasq with captured logs and startup health-check
+	dnsmasqLogPath := c.runtimePath("dnsmasq.log")
+	dnsmasqLog, err := os.OpenFile(dnsmasqLogPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		c.rollback()
+		return fmt.Errorf("failed to create dnsmasq log file: %w", err)
+	}
+	defer dnsmasqLog.Close()
+
 	c.dnsmasqCmd = exec.Command("dnsmasq",
 		"--user=root",
 		"--no-hosts",
@@ -212,6 +293,8 @@ rsn_pairwise=CCMP
 		"--bind-interfaces",
 		"-p", "0",
 	)
+	c.dnsmasqCmd.Stdout = dnsmasqLog
+	c.dnsmasqCmd.Stderr = dnsmasqLog
 	if err := c.dnsmasqCmd.Start(); err != nil {
 		c.rollback()
 		return fmt.Errorf("failed to start dnsmasq: %w", err)
@@ -222,45 +305,95 @@ rsn_pairwise=CCMP
 			_ = c.dnsmasqCmd.Wait()
 		}
 		_ = os.Remove(dnsmasqLeasePath)
+		_ = os.Remove(dnsmasqLogPath)
 	})
 
+	// Verify dnsmasq stays alive after startup
+	time.Sleep(300 * time.Millisecond)
+	if err := c.dnsmasqCmd.Process.Signal(syscall.Signal(0)); err != nil {
+		logData, _ := os.ReadFile(dnsmasqLogPath)
+		c.rollback()
+		return fmt.Errorf("dnsmasq exited during initialization: %s", strings.TrimSpace(string(logData)))
+	}
+
 	// 10. Firewall Routing & Zero-Trust Isolation NAT
-	_ = exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1").Run()
+	if err := runCmd("sysctl", "-w", "net.ipv4.ip_forward=1"); err != nil {
+		c.rollback()
+		return err
+	}
 
 	// Redirect DNS queries arriving on AP interface directly to Gateway IP (e.g. 10.42.0.1:53)
-	// eliminating route_localnet=1 and protecting host loopback services
 	dnsTarget := c.cfg.GatewayIP + ":53"
-	_ = exec.Command("iptables", "-t", "nat", "-I", "PREROUTING", "1", "-i", c.cfg.APInterface, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", dnsTarget).Run()
+	if err := runCmd("iptables", "-t", "nat", "-I", "PREROUTING", "1", "-i", c.cfg.APInterface, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", dnsTarget); err != nil {
+		c.rollback()
+		return err
+	}
 	c.addCleanup(func() {
 		_ = exec.Command("iptables", "-t", "nat", "-D", "PREROUTING", "-i", c.cfg.APInterface, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", dnsTarget).Run()
 	})
 
-	_ = exec.Command("iptables", "-t", "nat", "-I", "PREROUTING", "1", "-i", c.cfg.APInterface, "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", dnsTarget).Run()
+	if err := runCmd("iptables", "-t", "nat", "-I", "PREROUTING", "1", "-i", c.cfg.APInterface, "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", dnsTarget); err != nil {
+		c.rollback()
+		return err
+	}
 	c.addCleanup(func() {
 		_ = exec.Command("iptables", "-t", "nat", "-D", "PREROUTING", "-i", c.cfg.APInterface, "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", dnsTarget).Run()
 	})
 
+	// Zero-Trust Host INPUT Policy on AP interface: allow only DHCP (67/68), DNS (53), and established flows
+	inputRules := [][]string{
+		{"-i", c.cfg.APInterface, "-j", "DROP"},
+		{"-i", c.cfg.APInterface, "-p", "tcp", "--dport", "53", "-j", "ACCEPT"},
+		{"-i", c.cfg.APInterface, "-p", "udp", "--dport", "53", "-j", "ACCEPT"},
+		{"-i", c.cfg.APInterface, "-p", "udp", "--dport", "67:68", "-j", "ACCEPT"},
+		{"-i", c.cfg.APInterface, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"},
+	}
+	for _, rule := range inputRules {
+		insArgs := append([]string{"-I", "INPUT", "1"}, rule...)
+		delArgs := append([]string{"-D", "INPUT"}, rule...)
+		if err := runCmd("iptables", insArgs...); err != nil {
+			c.rollback()
+			return err
+		}
+		dArgs := delArgs
+		c.addCleanup(func() {
+			_ = exec.Command("iptables", dArgs...).Run()
+		})
+	}
+
 	// Masquerade NAT & Forward
-	_ = exec.Command("iptables", "-t", "nat", "-I", "POSTROUTING", "1", "-s", c.cfg.SubnetCIDR, "-o", c.cfg.ParentIface, "-j", "MASQUERADE").Run()
+	if err := runCmd("iptables", "-t", "nat", "-I", "POSTROUTING", "1", "-s", c.cfg.SubnetCIDR, "-o", c.cfg.ParentIface, "-j", "MASQUERADE"); err != nil {
+		c.rollback()
+		return err
+	}
 	c.addCleanup(func() {
 		_ = exec.Command("iptables", "-t", "nat", "-D", "POSTROUTING", "-s", c.cfg.SubnetCIDR, "-o", c.cfg.ParentIface, "-j", "MASQUERADE").Run()
 	})
 
-	_ = exec.Command("iptables", "-I", "FORWARD", "1", "-i", c.cfg.APInterface, "-o", c.cfg.ParentIface, "-j", "ACCEPT").Run()
+	if err := runCmd("iptables", "-I", "FORWARD", "1", "-i", c.cfg.APInterface, "-o", c.cfg.ParentIface, "-j", "ACCEPT"); err != nil {
+		c.rollback()
+		return err
+	}
 	c.addCleanup(func() {
 		_ = exec.Command("iptables", "-D", "FORWARD", "-i", c.cfg.APInterface, "-o", c.cfg.ParentIface, "-j", "ACCEPT").Run()
 	})
 
-	_ = exec.Command("iptables", "-I", "FORWARD", "1", "-i", c.cfg.ParentIface, "-o", c.cfg.APInterface, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT").Run()
+	if err := runCmd("iptables", "-I", "FORWARD", "1", "-i", c.cfg.ParentIface, "-o", c.cfg.APInterface, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"); err != nil {
+		c.rollback()
+		return err
+	}
 	c.addCleanup(func() {
 		_ = exec.Command("iptables", "-D", "FORWARD", "-i", c.cfg.ParentIface, "-o", c.cfg.APInterface, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT").Run()
 	})
 
 	// IPv6 Leak Protection: Prevent unencrypted or unmonitored IPv6 traffic bypass
-	_ = exec.Command("ip6tables", "-I", "FORWARD", "1", "-i", c.cfg.APInterface, "-j", "DROP").Run()
-	c.addCleanup(func() {
-		_ = exec.Command("ip6tables", "-D", "FORWARD", "-i", c.cfg.APInterface, "-j", "DROP").Run()
-	})
+	if err := runCmd("ip6tables", "-I", "FORWARD", "1", "-i", c.cfg.APInterface, "-j", "DROP"); err != nil {
+		log.Printf("Warning: failed to install IPv6 forward drop rule: %v", err)
+	} else {
+		c.addCleanup(func() {
+			_ = exec.Command("ip6tables", "-D", "FORWARD", "-i", c.cfg.APInterface, "-j", "DROP").Run()
+		})
+	}
 
 	c.running = true
 	c.healthy = true
@@ -269,9 +402,9 @@ rsn_pairwise=CCMP
 	go c.superviseProcess(c.hostapdCmd, "hostapd")
 	go c.superviseProcess(c.dnsmasqCmd, "dnsmasq")
 
-	log.Printf("SUCCESS: Wi-Fi Hotspot [%s] ACTIVE on [%s]! (Password: %s, ClientIsolation: %v)", c.cfg.SSID, c.cfg.APInterface, c.cfg.Password, c.cfg.ClientIsolation)
+	log.Printf("SUCCESS: Wi-Fi Hotspot [%s] ACTIVE on [%s] (ClientIsolation: %v)", c.cfg.SSID, c.cfg.APInterface, c.cfg.ClientIsolation)
 	log.Printf("SUCCESS: DHCP Server [10.42.0.10 - 10.42.0.50] ready to serve clients")
-	log.Printf("SUCCESS: Stealth NAT Active -> All client DNS traffic redirected to DoH %s", dnsTarget)
+	log.Printf("SUCCESS: AP NAT & INPUT Policy Active -> client DNS redirected to %s", dnsTarget)
 	return nil
 }
 
@@ -290,7 +423,75 @@ func (c *Controller) GetConnectedClients() ([]ConnectedClient, error) {
 		stats = ParseStationDump(string(out))
 	}
 
-	return MergeClientStats(leases, stats), nil
+	clients := MergeClientStats(leases, stats)
+	c.mu.Lock()
+	for i := range clients {
+		if c.blockedMACs[strings.ToLower(clients[i].MAC)] {
+			clients[i].Blocked = true
+		}
+	}
+	c.mu.Unlock()
+	return clients, nil
+}
+
+// KickClient forcefully disconnects a wireless station from the AP interface.
+func (c *Controller) KickClient(mac string) error {
+	hw, err := net.ParseMAC(strings.TrimSpace(mac))
+	if err != nil {
+		return fmt.Errorf("invalid MAC address %q: %w", mac, err)
+	}
+	c.mu.Lock()
+	running := c.running
+	ap := c.cfg.APInterface
+	c.mu.Unlock()
+	if !running {
+		return errors.New("hotspot is not active")
+	}
+	if out, err := exec.Command("iw", "dev", ap, "station", "del", hw.String()).CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to kick station %s: %s (%w)", hw.String(), strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// BlockClient drops all forwarded internet traffic from a wireless client MAC address.
+func (c *Controller) BlockClient(mac string) error {
+	hw, err := net.ParseMAC(strings.TrimSpace(mac))
+	if err != nil {
+		return fmt.Errorf("invalid MAC address %q: %w", mac, err)
+	}
+	norm := strings.ToLower(hw.String())
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.running {
+		return errors.New("hotspot is not active")
+	}
+	if c.blockedMACs[norm] {
+		return nil
+	}
+	if out, err := exec.Command("iptables", "-I", "FORWARD", "1", "-i", c.cfg.APInterface, "-m", "mac", "--mac-source", norm, "-j", "DROP").CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to block client %s: %s (%w)", norm, strings.TrimSpace(string(out)), err)
+	}
+	c.blockedMACs[norm] = true
+	return nil
+}
+
+// UnblockClient restores forwarded internet traffic for a previously blocked client MAC address.
+func (c *Controller) UnblockClient(mac string) error {
+	hw, err := net.ParseMAC(strings.TrimSpace(mac))
+	if err != nil {
+		return fmt.Errorf("invalid MAC address %q: %w", mac, err)
+	}
+	norm := strings.ToLower(hw.String())
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.blockedMACs[norm] {
+		return nil
+	}
+	_ = exec.Command("iptables", "-D", "FORWARD", "-i", c.cfg.APInterface, "-m", "mac", "--mac-source", norm, "-j", "DROP").Run()
+	delete(c.blockedMACs, norm)
+	return nil
 }
 
 // IsHealthy returns true if the hotspot and its child processes are running normally.
@@ -325,6 +526,10 @@ func (c *Controller) Close() error {
 	c.healthy = false
 
 	log.Println("HOTSPOT: Stopping Wi-Fi Hotspot and cleaning up NAT in LIFO order...")
+	for mac := range c.blockedMACs {
+		_ = exec.Command("iptables", "-D", "FORWARD", "-i", c.cfg.APInterface, "-m", "mac", "--mac-source", mac, "-j", "DROP").Run()
+	}
+	c.blockedMACs = make(map[string]bool)
 	c.rollback()
 	log.Println("SUCCESS: Hotspot & NAT cleaned up safely!")
 	return nil
