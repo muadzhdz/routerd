@@ -72,3 +72,19 @@ func TestControllerHealthAndIsolation(t *testing.T) {
 		t.Fatal("expected ClientIsolation to be true")
 	}
 }
+
+func TestValidatePassphrase(t *testing.T) {
+	if err := ValidatePassphrase("short"); err == nil {
+		t.Fatal("expected error for passphrase shorter than 8 characters")
+	}
+	if err := ValidatePassphrase("validpass123"); err != nil {
+		t.Fatalf("expected valid passphrase to pass, got: %v", err)
+	}
+	longPass := make([]byte, 64)
+	for i := range longPass {
+		longPass[i] = 'a'
+	}
+	if err := ValidatePassphrase(string(longPass)); err == nil {
+		t.Fatal("expected error for passphrase longer than 63 characters")
+	}
+}

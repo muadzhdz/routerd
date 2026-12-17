@@ -345,7 +345,8 @@ func main() {
 
 	// 2. If hotspot is active: Start Wi-Fi Access Point & Zero-Trust Isolation NAT
 	var hotspotCtrl *hotspot.Controller
-	dnsAddrs := []string{"0.0.0.0:53"}
+	hotspotActive := false
+	dnsAddrs := []string{"127.0.0.1:53"}
 	if finalHotspot {
 		hotspotCtrl = hotspot.NewController(hotspot.Config{
 			ParentIface:     iface.Name,
@@ -356,6 +357,8 @@ func main() {
 		if err := hotspotCtrl.Start(); err != nil {
 			log.Printf("Warning Hotspot: %v", err)
 		} else {
+			hotspotActive = true
+			dnsAddrs = append(dnsAddrs, hotspotCtrl.GatewayIP()+":53")
 			hotspot.SetDefaultController(hotspotCtrl)
 			defer func() {
 				hotspot.SetDefaultController(nil)
@@ -364,7 +367,7 @@ func main() {
 		}
 	}
 
-	// 3. Start Stealth DoH/DoT DNS Resolver Engine with In-Memory Cache, Ad-Blocker & Multi-Protocol Fallback
+	// 3. Start DoH/DoT DNS Resolver Engine with In-Memory Cache, Ad-Blocker & Multi-Protocol Fallback
 	dnsServer, err := dns.NewServer(dns.ServerConfig{
 		ListenAddrs:   dnsAddrs,
 		Upstreams:     fileCfg.Upstreams,
@@ -374,22 +377,27 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize DNS Resolver: %v", err)
 	}
+	dnsActive := false
 	if err := dnsServer.Start(); err != nil {
-		log.Printf("Warning: Failed to start DNS Server: %v", err)
+		log.Printf("Warning: Failed to start DNS Server: %v (skipping system DNS redirect)", err)
+	} else {
+		dnsActive = true
+		defer dnsServer.Close()
+
+		// Divert system DNS on target interface to 127.0.0.1 via systemd-resolved
+		if err := exec.Command("resolvectl", "dns", iface.Name, "127.0.0.1").Run(); err != nil {
+			log.Printf("Warning: resolvectl dns failed for %s: %v", iface.Name, err)
+		} else {
+			_ = exec.Command("resolvectl", "flush-caches").Run()
+			log.Printf("SUCCESS: System DNS [%s] redirected to 127.0.0.1 (DoH/DoT)", iface.Name)
+			defer func() {
+				_ = exec.Command("resolvectl", "revert", iface.Name).Run()
+				_ = exec.Command("resolvectl", "flush-caches").Run()
+				log.Println("SUCCESS: DNS reverted to default DHCP.")
+			}()
+		}
 	}
-	defer dnsServer.Close()
-
-	// Divert system DNS on target interface to 127.0.0.1 via systemd-resolved
-	_ = exec.Command("resolvectl", "dns", iface.Name, "127.0.0.1").Run()
-	_ = exec.Command("resolvectl", "flush-caches").Run()
-	log.Printf("SUCCESS: System DNS [%s] redirected to 127.0.0.1 (DoH/DoT Cloudflare/Google/Quad9)!", iface.Name)
-
-	// Guarantee default DNS restoration on program exit
-	defer func() {
-		_ = exec.Command("resolvectl", "revert", iface.Name).Run()
-		_ = exec.Command("resolvectl", "flush-caches").Run()
-		log.Println("SUCCESS: DNS reverted to default DHCP.")
-	}()
+	_ = dnsActive
 
 	// 4. If VPN is enabled: Start WireGuard VPN uplink & apply policy routing
 	var vpnCtrl *vpn.Controller
@@ -425,8 +433,10 @@ func main() {
 	ipcServer := ipc.NewServer(sockPath)
 	ipcServer.RegisterCommandHandler("status", func(args []string) (string, error) {
 		hotspotStr := "DISABLED"
-		if finalHotspot {
+		if hotspotActive {
 			hotspotStr = fmt.Sprintf("ACTIVE (SSID: %s)", finalSSID)
+		} else if finalHotspot {
+			hotspotStr = "FAILED"
 		}
 		vpnStr := "DISABLED"
 		if vpnActive {
@@ -438,7 +448,7 @@ func main() {
 		data, _ := json.Marshal(map[string]any{
 			"wan_iface":      iface.Name,
 			"wan_ip":         wanIP,
-			"hotspot_active": finalHotspot,
+			"hotspot_active": hotspotActive,
 			"ssid":           finalSSID,
 			"vpn_active":     vpnActive,
 			"vpn_iface":      vpnIface,
@@ -473,9 +483,11 @@ func main() {
 		log.Println("=========================================================")
 		log.Println("routerd DAEMON ACTIVE IN BACKGROUND (HEADLESS MODE)")
 		log.Printf("WAN Interface : %s (%s)", iface.Name, wanIP)
-		if finalHotspot {
-			log.Printf("Hotspot AP    : SSID [%s] | Gateway 10.42.0.1 (ap0)", finalSSID)
-			log.Println("Stealth NAT   : Port 53 redirected to DoH 127.0.0.1:53")
+		if hotspotActive {
+			log.Printf("Hotspot AP    : SSID [%s] | Gateway %s (ap0)", finalSSID, hotspotCtrl.GatewayIP())
+			log.Printf("DNS Redirect  : Port 53 (UDP+TCP) redirected to %s:53", hotspotCtrl.GatewayIP())
+		} else if finalHotspot {
+			log.Println("Hotspot AP    : FAILED")
 		}
 		if vpnActive {
 			log.Printf("VPN Uplink    : WireGuard ACTIVE on [%s] (Policy Routing Table 51820)", vpnIface)
@@ -491,7 +503,7 @@ func main() {
 		// Telemetry sampling loop to broadcast over IPC socket
 		col := telemetry.NewCollector(telemetry.Config{
 			WANIface:      iface.Name,
-			HotspotActive: finalHotspot,
+			HotspotActive: hotspotActive,
 			StatsProvider: eng,
 		})
 
@@ -533,7 +545,7 @@ func main() {
 		dashCfg := dashboard.Config{
 			WANIface:         iface.Name,
 			WANIP:            wanIP,
-			HotspotActive:    finalHotspot,
+			HotspotActive:    hotspotActive,
 			SSID:             finalSSID,
 			VPNActive:        vpnActive,
 			VPNIface:         vpnIface,
