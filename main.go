@@ -311,6 +311,7 @@ func main() {
 		}
 
 		dashCfg := dashboard.Config{
+			Version:          Version,
 			WANIface:         statusInfo.WANIface,
 			WANIP:            statusInfo.WANIP,
 			XDPStatus:        statusInfo.XDPStatus,
@@ -750,6 +751,7 @@ func main() {
 		log.Println("\nReceived termination signal. Initiating graceful shutdown...")
 	} else {
 		dashCfg := dashboard.Config{
+			Version:          Version,
 			WANIface:         iface.Name,
 			WANIP:            wanIP,
 			XDPStatus:        eng.XDPStatus(),

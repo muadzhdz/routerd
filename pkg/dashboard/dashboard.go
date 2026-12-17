@@ -41,6 +41,7 @@ var (
 
 // Config carries initial parameters for dashboard initialization.
 type Config struct {
+	Version          string
 	WANIface         string
 	WANIP            string
 	XDPStatus        string
@@ -122,7 +123,14 @@ type Model struct {
 	searchActive     bool
 	searchQuery      string
 	statusMsg        string
-	showHelp         bool
+	overlay          overlayMode
+	menuCursor       int
+	menuAnimFrame    int
+	optTab           int
+	optCursor        int
+	helpScroll       int
+	useBlockGraph    bool
+	maxLogs          int
 	selectedIdx      int
 	selectedLogIdx   int
 	logViewportStart int
@@ -205,6 +213,7 @@ func NewModel(cfg Config) Model {
 		cfg:          cfg,
 		collector:    col,
 		startTime:    time.Now(),
+		maxLogs:      500,
 		clampHistory: make([]int, histLen),
 		dnsHistory:   make([]int, histLen),
 		rxHistory:    make([]int, histLen),
@@ -235,7 +244,142 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 
 	switch msg := msg.(type) {
+	case menuAnimMsg:
+		if m.overlay != overlayNone {
+			m.menuAnimFrame++
+			cmds = append(cmds, menuAnimCmd())
+		}
+
 	case tea.KeyMsg:
+		// 1. Overlay keyboard routing (Main Menu -> Options -> Help)
+		if m.overlay != overlayNone {
+			switch m.overlay {
+			case overlayMainMenu:
+				switch msg.String() {
+				case "esc":
+					m.overlay = overlayNone
+				case "up", "k":
+					m.menuCursor = (m.menuCursor + 2) % 3
+				case "down", "j":
+					m.menuCursor = (m.menuCursor + 1) % 3
+				case "enter", " ":
+					switch m.menuCursor {
+					case 0:
+						m.overlay = overlayOptions
+					case 1:
+						m.overlay = overlayHelp
+						m.helpScroll = 0
+					case 2:
+						m.quitting = true
+						if m.cfg.ShutdownFunc != nil {
+							m.cfg.ShutdownFunc()
+						}
+						return m, tea.Quit
+					}
+				case "q", "ctrl+c":
+					m.quitting = true
+					if m.cfg.ShutdownFunc != nil {
+						m.cfg.ShutdownFunc()
+					}
+					return m, tea.Quit
+				}
+				return m, nil
+
+			case overlayOptions:
+				items := m.optionsForTab(m.optTab)
+				switch msg.String() {
+				case "esc":
+					m.overlay = overlayMainMenu
+				case "tab":
+					m.optTab = (m.optTab + 1) % 4
+					m.optCursor = 0
+				case "shift+tab":
+					m.optTab = (m.optTab + 3) % 4
+					m.optCursor = 0
+				case "1":
+					m.optTab, m.optCursor = 0, 0
+				case "2":
+					m.optTab, m.optCursor = 1, 0
+				case "3":
+					m.optTab, m.optCursor = 2, 0
+				case "4":
+					m.optTab, m.optCursor = 3, 0
+				case "up", "k":
+					if len(items) > 0 {
+						m.optCursor = (m.optCursor + len(items) - 1) % len(items)
+					}
+				case "down", "j":
+					if len(items) > 0 {
+						m.optCursor = (m.optCursor + 1) % len(items)
+					}
+				case "left", "right", "h", "l", "enter", " ":
+					if len(items) > 0 && m.optCursor < len(items) {
+						switch items[m.optCursor].key {
+						case "graph_symbol":
+							m.useBlockGraph = !m.useBlockGraph
+						case "feed_buffer":
+							switch m.maxLogs {
+							case 200:
+								m.maxLogs = 500
+							case 500:
+								m.maxLogs = 1000
+							default:
+								m.maxLogs = 200
+							}
+						case "auto_scroll":
+							m.feedPaused = !m.feedPaused
+						case "feed_mode":
+							m.feedFilterMode = (m.feedFilterMode + 1) % 4
+						case "port_8080":
+							if m.cfg.ActionFunc != nil {
+								if out, err := m.cfg.ActionFunc("ports", "block", "8080"); err == nil {
+									m.statusMsg = out
+								} else {
+									m.statusMsg = err.Error()
+								}
+							}
+						case "port_445":
+							if m.cfg.ActionFunc != nil {
+								if out, err := m.cfg.ActionFunc("ports", "block", "445"); err == nil {
+									m.statusMsg = out
+								} else {
+									m.statusMsg = err.Error()
+								}
+							}
+						}
+					}
+				case "q", "ctrl+c":
+					m.overlay = overlayNone
+				}
+				return m, nil
+
+			case overlayHelp:
+				switch msg.String() {
+				case "esc", "q", "?":
+					m.overlay = overlayNone
+				case "up", "k":
+					if m.helpScroll > 0 {
+						m.helpScroll--
+					}
+				case "down", "j":
+					if m.helpScroll < len(helpEntries)-1 {
+						m.helpScroll++
+					}
+				case "pgup":
+					m.helpScroll = max(0, m.helpScroll-6)
+				case "pgdown":
+					m.helpScroll = min(len(helpEntries)-1, m.helpScroll+6)
+				case "ctrl+c":
+					m.quitting = true
+					if m.cfg.ShutdownFunc != nil {
+						m.cfg.ShutdownFunc()
+					}
+					return m, tea.Quit
+				}
+				return m, nil
+			}
+		}
+
 		if m.searchActive {
 			switch msg.Type {
 			case tea.KeyEsc:
@@ -278,8 +422,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.logs = []string{fmt.Sprintf("[%s] Activity buffer cleared.", time.Now().Format("15:04:05"))}
 			m.selectedLogIdx = 0
 			m.logViewportStart = 0
-		case "?":
-			m.showHelp = !m.showHelp
+		case "?", "f1":
+			m.overlay = overlayHelp
+			m.helpScroll = 0
+			return m, menuAnimCmd()
+		case "o", "f2":
+			m.overlay = overlayOptions
+			return m, menuAnimCmd()
 		case " ":
 			m.feedPaused = !m.feedPaused
 			if m.feedPaused {
@@ -398,14 +547,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		case "esc":
-			m.showHelp = false
-			m.searchActive = false
-			m.searchQuery = ""
-			m.statusMsg = ""
-			m.filterClientIP = ""
-			m.feedFilterMode = 0
-			m.selectedLogIdx = 0
-			m.logViewportStart = 0
+			if m.searchActive || m.searchQuery != "" || m.filterClientIP != "" || m.feedFilterMode != 0 || m.statusMsg != "" {
+				m.searchActive = false
+				m.searchQuery = ""
+				m.statusMsg = ""
+				m.filterClientIP = ""
+				m.feedFilterMode = 0
+				m.selectedLogIdx = 0
+				m.logViewportStart = 0
+			} else {
+				m.overlay = overlayMainMenu
+				m.menuCursor = 0
+				return m, menuAnimCmd()
+			}
 		}
 
 	case tea.WindowSizeMsg:
@@ -481,7 +635,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *Model) addLog(entry string) {
 	wasAtEnd := !m.feedPaused && ((m.selectedLogIdx >= len(m.logs)-1) || (m.selectedLogIdx == 0 && len(m.logs) == 0))
 	m.logs = append(m.logs, entry)
-	maxLogs := 500
+	maxLogs := m.maxLogs
+	if maxLogs <= 0 {
+		maxLogs = 500
+	}
 	if len(m.logs) > maxLogs {
 		m.logs = m.logs[len(m.logs)-maxLogs:]
 		if m.selectedLogIdx > 0 {
@@ -1472,27 +1629,15 @@ func (m Model) View() string {
 		totalH = 24
 	}
 
-	if m.showHelp {
-		helpLines := []string{
-			styleHeaderCol.Render("Navigation & Controls"),
-			"",
-			"  Tab            Switch focus (Stations <-> Live Feed)",
-			"  Up/Down, j/k   Move selection cursor",
-			"  PgUp / PgDn    Scroll live feed by page",
-			"  g / G          Jump to oldest / latest entry",
-			"  Enter          Filter live feed by selected station IP",
-			"  1 / 2 / 3 / 4  Filter feed: 1=All  2=DNS  3=Proc  4=Blocked",
-			"  /              Live text search in feed (Enter lock, Esc clear)",
-			"  Space          Pause / resume live feed auto-scroll",
-			"  K / X          Stations pane: Kick (K) or Block/Unblock (X) MAC",
-			"  B              Live Feed pane: Sinkhole selected DNS domain",
-			"  b / n          Toggle WAN / LAN bandwidth graph",
-			"  c              Clear live activity buffer",
-			"  Esc            Clear filters / search / close help",
-			"  ?              Toggle this help overlay",
-			"  q / Ctrl+C     Quit (or detach from background daemon)",
+	if m.overlay != overlayNone {
+		switch m.overlay {
+		case overlayMainMenu:
+			return m.renderMainMenuOverlay(totalW, totalH)
+		case overlayOptions:
+			return m.renderOptionsOverlay(totalW, totalH)
+		case overlayHelp:
+			return m.renderHelpOverlay(totalW, totalH)
 		}
-		return renderStyledBtopBox(totalW, totalH, styleBorderFeed, styleTabFeed, []string{"help", "keybindings"}, "routerd", "Esc/? close", "", "", helpLines)
 	}
 
 	uptime := time.Since(m.startTime).Round(time.Second)
@@ -1814,7 +1959,7 @@ func (m Model) View() string {
 	if m.cfg.IsRemoteClient {
 		quitAction = "detach"
 	}
-	footerMsg := fmt.Sprintf("tab focus   ↑/↓ select   ↵ filter   1-4 mode   / search   Space pause   b/n net   ? help   q %s", quitAction)
+	footerMsg := fmt.Sprintf("Esc menu   o options   ? help   tab focus   1-4 mode   / search   Space pause   b/n net   q %s", quitAction)
 	footerMsg = runewidth.Truncate(footerMsg, totalW, "…")
 	footerStyle := lipgloss.NewStyle().
 		Faint(true).

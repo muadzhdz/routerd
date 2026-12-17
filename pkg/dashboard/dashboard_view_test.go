@@ -190,13 +190,13 @@ func TestDashboardNoHardcodedFakeValues(t *testing.T) {
 		}
 	}
 
-	// Verify help overlay toggles cleanly with '?' and closes with Esc
+	// Verify help overlay opens cleanly with '?' and closes with Esc
 	mHelp, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
-	if !strings.Contains(mHelp.(Model).View(), "Navigation & Controls") {
+	if !strings.Contains(mHelp.(Model).View(), "Description:") {
 		t.Error("expected '?' to open help overlay")
 	}
 	mClosed, _ := mHelp.(Model).Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if strings.Contains(mClosed.(Model).View(), "Navigation & Controls") {
+	if strings.Contains(mClosed.(Model).View(), "Description:") {
 		t.Error("expected Esc to close help overlay")
 	}
 }
@@ -300,6 +300,20 @@ func TestDashboardExactGeometryWithANSIColors(t *testing.T) {
 		for i, line := range lines {
 			if w := lipgloss.Width(line); w > sz[0] {
 				t.Errorf("%dx%d: line %d visual width %d exceeds %d", sz[0], sz[1], i, w, sz[0])
+			}
+		}
+
+		// Also verify Main Menu, Options, and Help overlays obey exact geometry with ANSI256
+		for _, mode := range []overlayMode{overlayMainMenu, overlayOptions, overlayHelp} {
+			m.overlay = mode
+			ovLines := strings.Split(m.View(), "\n")
+			if len(ovLines) != sz[1] {
+				t.Errorf("%dx%d overlay %d: expected exact %d lines, got %d", sz[0], sz[1], mode, sz[1], len(ovLines))
+			}
+			for i, line := range ovLines {
+				if w := lipgloss.Width(line); w > sz[0] {
+					t.Errorf("%dx%d overlay %d: line %d visual width %d exceeds %d", sz[0], sz[1], mode, i, w, sz[0])
+				}
 			}
 		}
 	}
