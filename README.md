@@ -1,11 +1,6 @@
-<pre align="center">
- ██████╗  ██████╗ ██╗   ██╗████████╗███████╗██████╗ ██████╗ 
- ██╔══██╗██╔═══██╗██║   ██║╚══██╔══╝██╔════╝██╔══██╗██╔══██╗
- ██████╔╝██║   ██║██║   ██║   ██║   █████╗  ██████╔╝██║  ██║
- ██╔══██╗██║   ██║██║   ██║   ██║   ██╔══╝  ██╔══██╗██║  ██║
- ██║  ██║╚██████╔╝╚██████╔╝   ██║   ███████╗██║  ██║██████╔╝
- ╚═╝  ╚═╝ ╚═════╝  ╚═════╝    ╚═╝   ╚══════╝╚═╝  ╚═╝╚═════╝ 
-</pre>
+<p align="center">
+  <img src="docs/assets/logo.png" alt="routerd" width="520" />
+</p>
 
 <p align="center">
   <a href="https://github.com/muadzhdz/routerd/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/muadzhdz/routerd/ci.yml?branch=main&style=flat-square&logo=github&label=CI" alt="CI" /></a>
@@ -19,6 +14,21 @@
 <p align="center">
   eBPF Linux network gateway with DoH/DoT DNS sinkhole, isolated Wi-Fi AP, WireGuard policy routing, and Bubbletea TUI.
 </p>
+
+<p align="center">
+  <img src="docs/assets/dashboard.png" alt="routerd TUI dashboard" width="100%" />
+</p>
+
+<details>
+<summary>Main Menu and Options overlays</summary>
+<br />
+<table>
+  <tr>
+    <td><img src="docs/assets/menu.png" alt="routerd main menu" width="100%" /></td>
+    <td><img src="docs/assets/options.png" alt="routerd options overlay" width="100%" /></td>
+  </tr>
+</table>
+</details>
 
 ## Architecture
 
