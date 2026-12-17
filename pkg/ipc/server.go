@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/muadzhdz/routerd/pkg/dns"
+	"github.com/muadzhdz/routerd/pkg/engine"
 	"github.com/muadzhdz/routerd/pkg/telemetry"
 )
 
@@ -257,6 +258,23 @@ func (s *Server) BroadcastSnapshot(snap telemetry.Snapshot) {
 // BroadcastDNSEvent sends a real-time DNS resolution event to all subscribed clients without blocking.
 func (s *Server) BroadcastDNSEvent(ev dns.DNSEvent) {
 	encoded, err := EncodeMessage(TypeDNSEvent, ev)
+	if err != nil {
+		return
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for _, client := range s.clients {
+		if client.subscribed {
+			s.sendToClient(client, encoded)
+		}
+	}
+}
+
+// BroadcastProcessEvent sends a real-time kernel process connect event to all subscribed clients without blocking.
+func (s *Server) BroadcastProcessEvent(ev engine.ProcessEvent) {
+	encoded, err := EncodeMessage(TypeProcessEvent, ev)
 	if err != nil {
 		return
 	}

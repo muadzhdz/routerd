@@ -285,12 +285,21 @@ func main() {
 		defer client.Close()
 
 		var statusInfo struct {
-			WANIface      string `json:"wan_iface"`
-			WANIP         string `json:"wan_ip"`
-			HotspotActive bool   `json:"hotspot_active"`
-			SSID          string `json:"ssid"`
-			VPNActive     bool   `json:"vpn_active"`
-			VPNIface      string `json:"vpn_iface"`
+			WANIface       string `json:"wan_iface"`
+			WANIP          string `json:"wan_ip"`
+			XDPStatus      string `json:"xdp_status"`
+			DNSActive      bool   `json:"dns_active"`
+			DNSRules       int    `json:"dns_rules"`
+			DNSUpstreams   string `json:"dns_upstreams"`
+			HotspotActive  bool   `json:"hotspot_active"`
+			HotspotHealthy bool   `json:"hotspot_healthy"`
+			SSID           string `json:"ssid"`
+			APMAC          string `json:"ap_mac"`
+			APChannel      int    `json:"ap_channel"`
+			APBand         string `json:"ap_band"`
+			APGateway      string `json:"ap_gateway"`
+			VPNActive      bool   `json:"vpn_active"`
+			VPNIface       string `json:"vpn_iface"`
 		}
 		if rawStatus, err := client.SendCommand(ctx, "status_json"); err == nil {
 			_ = json.Unmarshal([]byte(rawStatus), &statusInfo)
@@ -302,16 +311,26 @@ func main() {
 		}
 
 		dashCfg := dashboard.Config{
-			WANIface:       statusInfo.WANIface,
-			WANIP:          statusInfo.WANIP,
-			HotspotActive:  statusInfo.HotspotActive,
-			SSID:           statusInfo.SSID,
-			VPNActive:      statusInfo.VPNActive,
-			VPNIface:       statusInfo.VPNIface,
-			SnapshotChan:   snapCh,
-			DNSEventChan:   dnsCh,
-			IsRemoteClient: true,
-			ShutdownFunc:   func() { _ = client.Close() },
+			WANIface:         statusInfo.WANIface,
+			WANIP:            statusInfo.WANIP,
+			XDPStatus:        statusInfo.XDPStatus,
+			DNSActive:        statusInfo.DNSActive,
+			DNSRules:         statusInfo.DNSRules,
+			DNSUpstreams:     statusInfo.DNSUpstreams,
+			HotspotActive:    statusInfo.HotspotActive,
+			HotspotHealthy:   statusInfo.HotspotHealthy,
+			SSID:             statusInfo.SSID,
+			APMAC:            statusInfo.APMAC,
+			APChannel:        statusInfo.APChannel,
+			APBand:           statusInfo.APBand,
+			APGateway:        statusInfo.APGateway,
+			VPNActive:        statusInfo.VPNActive,
+			VPNIface:         statusInfo.VPNIface,
+			SnapshotChan:     snapCh,
+			DNSEventChan:     dnsCh,
+			ProcessEventChan: client.ProcessEvents(),
+			IsRemoteClient:   true,
+			ShutdownFunc:     func() { _ = client.Close() },
 		}
 
 		p := tea.NewProgram(dashboard.NewModel(dashCfg), tea.WithAltScreen())
@@ -535,14 +554,41 @@ func main() {
 			return "", fmt.Errorf("unknown ports action %q (expected: list, block, unblock)", action)
 		}
 	})
+	dnsRulesCount := 0
+	if dnsServer.Filter() != nil {
+		dnsRulesCount = dnsServer.Filter().Count()
+	}
+	dnsUpstreamsSummary := strings.Join(dnsServer.Upstreams(), ", ")
+	apMAC, apBand, apGateway := "", "", "10.42.0.1"
+	apChannel := 0
+	if hotspotActive && hotspotCtrl != nil {
+		apMAC = hotspotCtrl.APMAC()
+		apChannel = hotspotCtrl.Channel()
+		apBand = hotspotCtrl.Band()
+		apGateway = hotspotCtrl.GatewayIP()
+	}
+
 	ipcServer.RegisterCommandHandler("status_json", func(args []string) (string, error) {
+		apHealthy := hotspotActive
+		if hotspotCtrl != nil {
+			apHealthy = hotspotCtrl.IsHealthy()
+		}
 		data, _ := json.Marshal(map[string]any{
-			"wan_iface":      iface.Name,
-			"wan_ip":         wanIP,
-			"hotspot_active": hotspotActive,
-			"ssid":           finalSSID,
-			"vpn_active":     vpnActive,
-			"vpn_iface":      vpnIface,
+			"wan_iface":       iface.Name,
+			"wan_ip":          wanIP,
+			"xdp_status":      eng.XDPStatus(),
+			"dns_active":      dnsActive,
+			"dns_rules":       dnsRulesCount,
+			"dns_upstreams":   dnsUpstreamsSummary,
+			"hotspot_active":  hotspotActive,
+			"hotspot_healthy": apHealthy,
+			"ssid":            finalSSID,
+			"ap_mac":          apMAC,
+			"ap_channel":      apChannel,
+			"ap_band":         apBand,
+			"ap_gateway":      apGateway,
+			"vpn_active":      vpnActive,
+			"vpn_iface":       vpnIface,
 		})
 		return string(data), nil
 	})
@@ -619,13 +665,14 @@ func main() {
 			}
 		}()
 
+		// Broadcast kernel process connect events to IPC clients
 		go func() {
 			for {
 				select {
 				case <-ctx.Done():
 					return
 				case ev := <-eng.ProcessEvents():
-					log.Printf("SOCK %s -> %s:%d [%s] (PID: %d)", iface.Name, ev.DestIP, ev.DestPort, ev.Comm, ev.PID)
+					ipcServer.BroadcastProcessEvent(ev)
 				}
 			}
 		}()
@@ -636,8 +683,17 @@ func main() {
 		dashCfg := dashboard.Config{
 			WANIface:         iface.Name,
 			WANIP:            wanIP,
+			XDPStatus:        eng.XDPStatus(),
+			DNSActive:        dnsActive,
+			DNSRules:         dnsRulesCount,
+			DNSUpstreams:     dnsUpstreamsSummary,
 			HotspotActive:    hotspotActive,
+			HotspotHealthy:   hotspotActive && hotspotCtrl != nil && hotspotCtrl.IsHealthy(),
 			SSID:             finalSSID,
+			APMAC:            apMAC,
+			APChannel:        apChannel,
+			APBand:           apBand,
+			APGateway:        apGateway,
 			VPNActive:        vpnActive,
 			VPNIface:         vpnIface,
 			StatsProvider:    eng,

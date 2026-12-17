@@ -73,7 +73,7 @@ func TestDashboardNewFeatures(t *testing.T) {
 		t.Errorf("expected focusPane=1 after tab, got %d", model4.focusPane)
 	}
 	v4 := model4.View()
-	if !strings.Contains(v4, "LIVE FEED [ACTIVE · SELECTOR") {
+	if !strings.Contains(v4, "LIVE FEED [ACTIVE · ALL · SELECTOR") {
 		t.Errorf("View should indicate Live Feed is active with selector")
 	}
 
@@ -96,7 +96,7 @@ func TestDashboardNewFeatures(t *testing.T) {
 	}
 
 	// 7. Test Box 2 Dual-Card layout
-	if !strings.Contains(v1, "Wi-Fi AP (ap0)") || !strings.Contains(v1, "Stealth NAT Pipeline") {
+	if !strings.Contains(v1, "Wi-Fi AP (ap0)") || !strings.Contains(v1, "NAT & Firewall Pipeline") {
 		t.Errorf("View should contain dual-card layout for Box 2")
 	}
 
@@ -161,5 +161,41 @@ func TestDashboardRemoteClientMode(t *testing.T) {
 	vQuit := model3.View()
 	if !strings.Contains(vQuit, "Detached from routerd daemon") {
 		t.Errorf("expected quit view to show detached message, got: %s", vQuit)
+	}
+}
+
+func TestDashboardNoHardcodedFakeValues(t *testing.T) {
+	m := NewModel(Config{
+		WANIface:      "eth0",
+		HotspotActive: true,
+		SSID:          "lab-ap",
+		XDPStatus:     "GENERIC",
+	})
+	m.width = 120
+	m.height = 32
+
+	v := m.View()
+	forbidden := []string{
+		"9e:12:21:07:03:5f",
+		"10.100.2.185",
+		"route_localnet=1",
+		"XDP Native Protection ENABLED",
+		"TLS Scramble",
+		"802.11ac Virtual AP",
+	}
+	for _, s := range forbidden {
+		if strings.Contains(v, s) {
+			t.Errorf("dashboard output must not contain hardcoded fake string %q", s)
+		}
+	}
+
+	// Verify help overlay toggles cleanly with '?' and closes with Esc
+	mHelp, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	if !strings.Contains(mHelp.(Model).View(), "Navigation & Controls") {
+		t.Error("expected '?' to open help overlay")
+	}
+	mClosed, _ := mHelp.(Model).Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if strings.Contains(mClosed.(Model).View(), "Navigation & Controls") {
+		t.Error("expected Esc to close help overlay")
 	}
 }

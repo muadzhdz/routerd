@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/muadzhdz/routerd/pkg/dns"
+	"github.com/muadzhdz/routerd/pkg/engine"
 	"github.com/muadzhdz/routerd/pkg/telemetry"
 )
 
@@ -17,13 +18,14 @@ const (
 
 // Message types for IPC communication
 const (
-	TypeSubscribe = "subscribe"
-	TypeSnapshot  = "snapshot"
-	TypeDNSEvent  = "dns_event"
-	TypeCommand   = "command"
-	TypeResponse  = "response"
-	TypePing      = "ping"
-	TypePong      = "pong"
+	TypeSubscribe    = "subscribe"
+	TypeSnapshot     = "snapshot"
+	TypeDNSEvent     = "dns_event"
+	TypeProcessEvent = "process_event"
+	TypeCommand      = "command"
+	TypeResponse     = "response"
+	TypePing         = "ping"
+	TypePong         = "pong"
 )
 
 // GetDefaultSocketPath returns the preferred Unix socket path based on directory access.
@@ -82,6 +84,13 @@ func DecodeSnapshot(raw json.RawMessage) (telemetry.Snapshot, error) {
 // DecodeDNSEvent decodes a raw JSON payload into a dns.DNSEvent.
 func DecodeDNSEvent(raw json.RawMessage) (dns.DNSEvent, error) {
 	var ev dns.DNSEvent
+	err := json.Unmarshal(raw, &ev)
+	return ev, err
+}
+
+// DecodeProcessEvent decodes a raw JSON payload into an engine.ProcessEvent.
+func DecodeProcessEvent(raw json.RawMessage) (engine.ProcessEvent, error) {
+	var ev engine.ProcessEvent
 	err := json.Unmarshal(raw, &ev)
 	return ev, err
 }
