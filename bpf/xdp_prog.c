@@ -139,7 +139,7 @@ int xdp_router_func(struct xdp_md *ctx) {
 
       __u16 dport = bpf_ntohs(tcp->dest);
       __u8 *blocked = bpf_map_lookup_elem(&blocked_ports, &dport);
-      if ((blocked && *blocked == 1) || dport == 8080) {
+      if (blocked && *blocked == 1) {
         __u32 key = 0;
         __u64 *val = bpf_map_lookup_elem(&tcp_drop_count, &key);
         if (val) {
@@ -317,7 +317,7 @@ int trace_connect(struct trace_event_raw_sys_enter *ctx) {
   if (bpf_probe_read_user(&sin, sizeof(sin), addr_ptr) < 0)
     return 0;
 
-  if (sin.sin_family != AF_INET)
+  if (sin.sin_family != AF_INET || sin.sin_port == 0)
     return 0;
 
   struct proc_connect_event *ev = bpf_ringbuf_reserve(&connect_events, sizeof(*ev), 0);

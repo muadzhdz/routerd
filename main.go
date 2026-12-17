@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -40,12 +42,16 @@ func handleCLICommands(args []string) bool {
 	}
 
 	cmd := args[1]
+	if cmd == "help" {
+		printUsage()
+		return true
+	}
 	if cmd == "version" || cmd == "-v" || cmd == "--version" {
 		fmt.Printf("routerd version %s (commit: %s, built: %s)\n", Version, GitCommit, BuildDate)
 		return true
 	}
 
-	if cmd != "status" && cmd != "clients" && cmd != "ping" {
+	if cmd != "status" && cmd != "clients" && cmd != "ping" && cmd != "ports" {
 		return false
 	}
 
@@ -77,6 +83,12 @@ func handleCLICommands(args []string) bool {
 			log.Fatalf("Command %s failed: %v", cmd, err)
 		}
 		fmt.Println(resp)
+	case "ports":
+		resp, err := client.SendCommand(ctx, "ports", args[2:]...)
+		if err != nil {
+			log.Fatalf("Command ports failed: %v", err)
+		}
+		fmt.Println(resp)
 	}
 
 	return true
@@ -97,7 +109,7 @@ type CLIOptions struct {
 }
 
 func printUsage() {
-	fmt.Println("routerd - eBPF Stealth Router, DNS Resolver and Hotspot Daemon")
+	fmt.Println("routerd - eBPF Linux Network Gateway, DNS Sinkhole, and Wi-Fi AP Daemon")
 	fmt.Println()
 	fmt.Println("Usage:")
 	fmt.Println("  routerd [command]")
@@ -106,15 +118,17 @@ func printUsage() {
 	fmt.Println("Commands:")
 	fmt.Println("  status               Show status of the running background daemon")
 	fmt.Println("  clients              List active connected Wi-Fi clients")
+	fmt.Println("  ports [action]       Manage XDP blocked ports (list | block <port> | unblock <port>)")
 	fmt.Println("  ping                 Probe daemon IPC responsiveness")
 	fmt.Println("  version              Print routerd build and version information")
+	fmt.Println("  help                 Show this help message")
 	fmt.Println()
 	fmt.Println("Options:")
 	fmt.Println("  -c, --config PATH    Configuration file path (default: /etc/routerd/routerd.conf)")
 	fmt.Println("  -i, --iface NAME     Target WAN interface (default: auto-detect default route)")
-	fmt.Println("  -H, --hotspot        Enable Wi-Fi Access Point & Stealth NAT Router")
+	fmt.Println("  -H, --hotspot        Enable Wi-Fi Access Point & Isolated NAT Router")
 	fmt.Println("  -s, --ssid NAME      Wi-Fi Hotspot SSID name (default: from config or 'routerd')")
-	fmt.Println("  -p, --password PASS  Wi-Fi Hotspot password (min 8 chars, default: from config)")
+	fmt.Println("  -p, --password PASS  Wi-Fi Hotspot password (8-63 chars, default: from config)")
 	fmt.Println("  -V, --vpn            Enable WireGuard VPN uplink & policy routing")
 	fmt.Println("  -d, --headless       Run as background daemon without TUI Dashboard")
 	fmt.Println("  -a, --attach         Attach TUI to running background daemon")
@@ -122,11 +136,13 @@ func printUsage() {
 	fmt.Println("  -h, --help           Show this help message")
 	fmt.Println()
 	fmt.Println("Examples:")
-	fmt.Println("  sudo routerd -d -H                  # Run background daemon with Wi-Fi AP")
-	fmt.Println("  routerd                             # Open TUI dashboard (auto-attaches to daemon)")
-	fmt.Println("  routerd clients                     # Quick view of connected stations")
-	fmt.Println("  sudo routerd -H -V                  # Hotspot + WireGuard VPN tunnel")
-	fmt.Println("  sudo routerd -H -s 'lab' -p 'pass'  # Standalone foreground router with custom AP")
+	fmt.Println("  sudo routerd -d -H                        # Run background daemon with Wi-Fi AP")
+	fmt.Println("  routerd                                   # Open TUI dashboard (auto-attaches to daemon)")
+	fmt.Println("  routerd status                            # Show live daemon telemetry and status")
+	fmt.Println("  routerd clients                           # Quick view of connected stations")
+	fmt.Println("  routerd ports block 8080                  # Drop inbound TCP port 8080 in XDP")
+	fmt.Println("  sudo routerd -H -V                        # Hotspot + WireGuard VPN tunnel")
+	fmt.Println("  sudo routerd -H -s 'lab' -p 'routerd-lab' # Foreground router with custom AP")
 }
 
 func parseCLIOptions(args []string) (*CLIOptions, error) {
@@ -167,6 +183,9 @@ func parseCLIOptions(args []string) (*CLIOptions, error) {
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
+	}
+	if fs.NArg() > 0 {
+		return nil, fmt.Errorf("unknown command or argument: %q (run 'routerd --help' for usage)", fs.Arg(0))
 	}
 
 	fs.Visit(func(f *flag.Flag) {
@@ -216,6 +235,7 @@ func main() {
 		if err == flag.ErrHelp {
 			return
 		}
+		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
 
@@ -302,8 +322,19 @@ func main() {
 		return
 	}
 
-	// 0C. If daemon is NOT active and user ran unprivileged 'routerd' with no flags
-	if os.Geteuid() != 0 && !hasConfigFlags && !opts.Headless {
+	// 0C. If user explicitly requested --attach when daemon is NOT active
+	if opts.Attach {
+		fmt.Fprintln(os.Stderr, "Error: routerd daemon is not running.")
+		fmt.Fprintln(os.Stderr, "Start daemon with: sudo systemctl start routerd (or: sudo routerd -d -H)")
+		os.Exit(1)
+	}
+
+	// 0D. If daemon is NOT active and user is non-root
+	if os.Geteuid() != 0 {
+		if hasConfigFlags || opts.Headless {
+			fmt.Fprintln(os.Stderr, "Error: starting routerd requires root privileges (run with sudo).")
+			os.Exit(1)
+		}
 		fmt.Println("routerd daemon is not active.")
 		fmt.Println()
 		fmt.Println("To start in background via systemd:")
@@ -434,15 +465,75 @@ func main() {
 	ipcServer.RegisterCommandHandler("status", func(args []string) (string, error) {
 		hotspotStr := "DISABLED"
 		if hotspotActive {
-			hotspotStr = fmt.Sprintf("ACTIVE (SSID: %s)", finalSSID)
+			health := "healthy"
+			if hotspotCtrl != nil && !hotspotCtrl.IsHealthy() {
+				health = "degraded"
+			}
+			hotspotStr = fmt.Sprintf("ACTIVE (SSID: %s, %s)", finalSSID, health)
 		} else if finalHotspot {
 			hotspotStr = "FAILED"
+		}
+		dnsStr := "FAILED"
+		if dnsActive {
+			rules := 0
+			if dnsServer.Filter() != nil {
+				rules = dnsServer.Filter().Count()
+			}
+			dnsStr = fmt.Sprintf("ACTIVE (UDP+TCP, %d block rules, %d cached)", rules, dnsServer.Cache().Len())
 		}
 		vpnStr := "DISABLED"
 		if vpnActive {
 			vpnStr = fmt.Sprintf("ACTIVE (%s)", vpnIface)
+			if vpnCtrl != nil {
+				if hs, ok := vpnCtrl.LatestHandshake(); ok {
+					vpnStr = fmt.Sprintf("ACTIVE (%s, handshake %s ago)", vpnIface, time.Since(hs).Round(time.Second))
+				}
+			}
 		}
-		return fmt.Sprintf("routerd active\nWAN: %s (%s)\nHotspot: %s\nVPN: %s", iface.Name, wanIP, hotspotStr, vpnStr), nil
+		return fmt.Sprintf("routerd active\nWAN: %s (%s)\neBPF XDP: %s\nDNS: %s\nHotspot: %s\nVPN: %s",
+			iface.Name, wanIP, eng.XDPStatus(), dnsStr, hotspotStr, vpnStr), nil
+	})
+	ipcServer.RegisterCommandHandler("ports", func(args []string) (string, error) {
+		action := "list"
+		if len(args) > 0 {
+			action = strings.ToLower(args[0])
+		}
+		switch action {
+		case "list":
+			ports, err := eng.BlockedPorts()
+			if err != nil {
+				return "", err
+			}
+			if len(ports) == 0 {
+				return "No ports blocked in XDP map.", nil
+			}
+			sort.Slice(ports, func(i, j int) bool { return ports[i] < ports[j] })
+			parts := make([]string, len(ports))
+			for i, p := range ports {
+				parts[i] = strconv.Itoa(int(p))
+			}
+			return "Blocked ports (XDP): " + strings.Join(parts, ", "), nil
+		case "block", "unblock":
+			if len(args) < 2 {
+				return "", fmt.Errorf("usage: routerd ports %s <port>", action)
+			}
+			p, err := strconv.ParseUint(args[1], 10, 16)
+			if err != nil || p == 0 {
+				return "", fmt.Errorf("invalid port %q: must be 1-65535", args[1])
+			}
+			if action == "block" {
+				if err := eng.BlockPort(uint16(p)); err != nil {
+					return "", err
+				}
+				return fmt.Sprintf("Blocked TCP port %d in XDP map.", p), nil
+			}
+			if err := eng.UnblockPort(uint16(p)); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("Unblocked TCP port %d in XDP map.", p), nil
+		default:
+			return "", fmt.Errorf("unknown ports action %q (expected: list, block, unblock)", action)
+		}
 	})
 	ipcServer.RegisterCommandHandler("status_json", func(args []string) (string, error) {
 		data, _ := json.Marshal(map[string]any{
