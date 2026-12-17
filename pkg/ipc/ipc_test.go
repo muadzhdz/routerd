@@ -3,11 +3,13 @@ package ipc
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/muadzhdz/routerd/pkg/dns"
+	"github.com/muadzhdz/routerd/pkg/engine"
 	"github.com/muadzhdz/routerd/pkg/telemetry"
 )
 
@@ -112,6 +114,25 @@ func TestIPCLifecycle(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("timed out waiting for DNS event")
+	}
+
+	// 5. Test Process Event Broadcast
+	testProc := engine.ProcessEvent{
+		PID:      4242,
+		UID:      1000,
+		DestIP:   net.IPv4(1, 1, 1, 1),
+		DestPort: 443,
+		Comm:     "curl",
+	}
+	srv.BroadcastProcessEvent(testProc)
+
+	select {
+	case received := <-client.ProcessEvents():
+		if received.PID != 4242 || received.Comm != "curl" || received.DestPort != 443 {
+			t.Errorf("received unexpected process event: %+v", received)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for process event")
 	}
 }
 
